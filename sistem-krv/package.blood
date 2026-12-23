@@ -1,0 +1,10 @@
+Package {
+    name: "sistem_krv"
+    src: "."
+    entry: "sistem_krv.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "blood_ibex", allow_ffi: true }
+        Dep { name: "blood_mcp" }
+    ]
+}

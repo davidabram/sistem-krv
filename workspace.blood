@@ -1,0 +1,13 @@
+Workspace {
+    members: [
+        "blood-ibex",
+        "blood-mcp",
+        "sistem-krv",
+        "pkg/http",
+        "pkg/schedule",
+        "pkg/tls",
+        "pkg/tls/io",
+        "pkg/toml",
+        "pkg/verify",
+    ]
+}

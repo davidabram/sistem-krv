@@ -1,0 +1,129 @@
+{
+  "nodes": {
+    "blood": {
+      "inputs": {
+        "nixpkgs": "nixpkgs"
+      },
+      "locked": {
+        "lastModified": 1798011870,
+        "narHash": "sha256-sVgd76BO1h2D3sYwaFvRFK1AF3lqUIpBv839hKw6oPU=",
+        "owner": "davidabram",
+        "repo": "blood",
+        "rev": "90ea075003bdb5ffe64d61f34be7df226a0d3a36",
+        "type": "github"
+      },
+      "original": {
+        "owner": "davidabram",
+        "repo": "blood",
+        "rev": "90ea075003bdb5ffe64d61f34be7df226a0d3a36",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797808816,
+        "narHash": "sha256-vJFigjmXHH8iHNqF5rExgZeRZktXNgyxaGLo+jFnY28=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "1fbe61b5b2777efca71359c92e61e1a638760997",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.11",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "nixpkgs_2": {
+      "locked": {
+        "lastModified": 1794872590,
+        "narHash": "sha256-E+XLAfnC7+bdr4qlEgRv6cdGmiqTU5oeFNKCha7epqQ=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "f68407657ad294471eb4b2e65d193df26edf729f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-26.05",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "blood": "blood",
+        "nixpkgs": [
+          "blood",
+          "nixpkgs"
+        ],
+        "rust-overlay": "rust-overlay",
+        "sistem-jedan": "sistem-jedan"
+      }
+    },
+    "rust-overlay": {
+      "inputs": {
+        "nixpkgs": [
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1798014919,
+        "narHash": "sha256-4m/NAlL71jUFV8QtEXgkGdoc/516M5gFCFRbtz29cYs=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "cbb147b0c1ba528cf4cf888be59d4b236ed0c59f",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "rust-overlay_2": {
+      "inputs": {
+        "nixpkgs": [
+          "sistem-jedan",
+          "nixpkgs"
+        ]
+      },
+      "locked": {
+        "lastModified": 1795429968,
+        "narHash": "sha256-MJVmTxxAm87tT7yxH5BU8EnKGza32SQ2pqYsHWpJ1H4=",
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "rev": "ea2084066e0f3fed86a76a2654658ed2eb998046",
+        "type": "github"
+      },
+      "original": {
+        "owner": "oxalica",
+        "repo": "rust-overlay",
+        "type": "github"
+      }
+    },
+    "sistem-jedan": {
+      "inputs": {
+        "nixpkgs": "nixpkgs_2",
+        "rust-overlay": "rust-overlay_2"
+      },
+      "locked": {
+        "lastModified": 1797032149,
+        "narHash": "sha256-I0XQHmhT9S7MfGtm2D5e4oTTOdaJ1K7e/d0CTK1boA8=",
+        "owner": "davidabram",
+        "repo": "sistem-jedan",
+        "rev": "148ecc1f5dfb6823c74e459954c7ad4628703704",
+        "type": "github"
+      },
+      "original": {
+        "owner": "davidabram",
+        "repo": "sistem-jedan",
+        "rev": "148ecc1f5dfb6823c74e459954c7ad4628703704",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}

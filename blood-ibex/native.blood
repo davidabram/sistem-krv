@@ -1,0 +1,28 @@
+namespace blood_ibex
+
+pub shareable extern service Native {
+    fn last_error(mut out: [u8]) -> u64 = "sistem_last_error"
+    fn sandbox_harden() -> i32 = "sistem_sandbox_harden"
+    fn sandbox_lock() -> i32 = "sistem_sandbox_lock"
+    fn sandbox_selftest(mut out: [u8]) -> i64 = "sistem_sandbox_selftest"
+}
+
+@derive(Eq)
+pub struct NativeError { pub message: str }
+
+impl std.Show for NativeError {
+    fn show(x: Self, mut s: str) { s.push(x.message) }
+}
+
+pub fn last_error() -> NativeError needs { Native } {
+    let room = [0u8; 8192]
+    let len = std.num.min(Native.last_error(mut room[..]), room.len())
+    NativeError { message: std.sys.decode_utf8_lossy(room[0..len].to_vec()) }
+}
+
+pub fn sandbox_selftest() -> str needs { Native } fails { NativeError } {
+    let room = [0u8; 64]
+    let len = Native.sandbox_selftest(mut room[..])
+    if len < 0 { fail last_error() }
+    std.sys.decode_utf8_lossy(room[0..len.to_u64()].to_vec())
+}

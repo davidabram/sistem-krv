@@ -1,0 +1,11 @@
+/pkg
+/blood-ibex/lib
+
+/result
+/result-*
+/build
+/native/target
+.blood
+.direnv
+__pycache__
+/config.toml

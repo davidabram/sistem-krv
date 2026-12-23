@@ -1,0 +1,11 @@
+Package {
+    name: "blood_ibex"
+    src: "."
+    ffi: Ffi {
+        symbols: ["sistem_*"]
+        linux: Link {
+            lib_dirs: ["lib"]
+            libs: ["sistem_native", "gcc_s", "util", "rt", "pthread", "m", "dl"]
+        }
+    }
+}
