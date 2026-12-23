@@ -1,10 +1,10 @@
-# sistem-krv
+# sistem krv
 
-A code-mode MCP server written in [Blood](https://github.com/anomalyco/blood). An agent submits JavaScript or TypeScript through one tool, `execute`. The server runs it in a fresh, OS-sandboxed worker process on the [Ibex](https://github.com/expo/ibex) engine, where `tools.system1.decide()` queries OpenRouter's [Decisions API](https://openrouter.ai/docs/guides/features/decisions). The execution returns a JSON result.
+A code-mode MCP server written in [Blood](https://github.com/anomalyco/blood). An agent submits JavaScript or TypeScript through one tool, `execute`. The server runs it in a fresh, OS-sandboxed [Ibex](https://github.com/expo/ibex) worker process, where `tools.system1.decide()` queries OpenRouter's [Decisions API](https://openrouter.ai/docs/guides/features/decisions). The execution returns a JSON result.
 
-This is a port of [sistem-jedan's `ibex` branch](https://github.com/davidabram/sistem-jedan/pull/7). The same scripts and the same config file work unchanged. The [known differences](#differences-from-sistem-jedan) are listed below.
+It is a port of [sistem-jedan's `ibex` branch](https://github.com/davidabram/sistem-jedan/pull/7). The same scripts and config format work in both, with a few [differences](#differences-from-sistem-jedan).
 
-> **Experimental.** Blood is pre-alpha, and the Decisions API is in alpha.
+> **Experimental.** The interface and config format may change. Blood is pre-alpha, and the Decisions API is in alpha.
 
 ## Installation
 
@@ -16,7 +16,7 @@ nix profile add github:davidabram/sistem-krv
 
 ## Configuration
 
-The server reads the path given as its only argument, or `$XDG_CONFIG_HOME/sistem-krv/config.toml` (default `~/.config/sistem-krv/config.toml`). If the file is missing or invalid, the server prints the error to stderr and exits. Start from [`config.example.toml`](config.example.toml):
+A provider configuration is required. The server reads the path given as its only argument, or `$XDG_CONFIG_HOME/sistem-krv/config.toml` (default `~/.config/sistem-krv/config.toml`). If the file is missing or invalid, the server prints the error to stderr and exits.
 
 ```toml
 [provider]
@@ -72,16 +72,29 @@ Any answer can be `{ type: "refusal" }`, so check `answer.type`. The server chec
 
 ## Architecture
 
-There is one executable with three modes: `sistem-krv [CONFIG_PATH]` is the server, `sistem-krv --worker` is the sandboxed worker it starts for each execution, and `sistem-krv --sandbox-selftest` checks the sandbox and exits.
+There is one executable with three modes:
+
+- `sistem-krv [CONFIG_PATH]` is the MCP server. It reads the configuration, holds the API key and runs the Decisions API client.
+- `sistem-krv --worker` is a sandboxed worker written in Blood. It speaks Ibex's NDJSON worker protocol. The server starts a fresh one for every `execute` call and kills it afterwards. There is no pool and no reuse.
+- `sistem-krv --sandbox-selftest` runs Ibex's strict OS sandbox self-test and exits.
+
+The worker modes are chosen before any configuration or credentials are read. For each execution the server starts a supervisor task that owns the execution slot, the worker process and the worker's decisions. The supervisor:
+
+1. Starts `sistem-krv --worker` with an empty environment and piped stdin, stdout and stderr.
+2. Sends Ibex's `initTools` message, registering `system1.decide` as the only tool, then a `run` message with the code, the fuel budget, the remaining time and a grant of only `system1.decide`.
+3. Answers each `toolCall` from the worker by running the decision in the server and sending back a `toolResult`, until the worker sends `runResult`.
+4. Cancels and joins outstanding decisions, kills and reaps the worker, and only then frees the execution slot. This happens after success, failure, timeout, cancellation, a crash or a protocol error. When the server shuts down, it waits for every supervisor to finish.
+
+One deadline, measured by the server, covers worker startup, compilation, execution, decisions and handling the result.
+
+The code is split into three Blood packages and one Rust library:
 
 | Directory | Contents |
 | --- | --- |
-| `blood-mcp` | MCP over stdio, on top of Blood's `jsonrpc` package. Supports the `initialize` handshake (2024-11-05 to 2025-11-25) and the handshake-free 2026-07-28 protocol. |
-| `blood-ibex` | The worker, its protocol, and the supervisor that starts, checks, limits and cleans up workers. |
-| `sistem-krv` | Configuration, the `execute` tool, and the Decisions API client: validation, HTTP and proxies. |
-| `native` | The Rust adapter described below. |
-
-For each execution, a supervisor starts a worker with an empty environment, answers its tool calls, and enforces one deadline over startup, compilation, execution and decisions. When the execution ends for any reason, it cancels outstanding decisions, kills and reaps the worker, and only then frees the execution slot.
+| `blood-mcp` | MCP over stdio |
+| `blood-ibex` | The worker, its protocol and the supervisor |
+| `sistem-krv` | Configuration, the `execute` tool and the Decisions API client |
+| `native` | The Rust library described below |
 
 ### Native code
 
@@ -100,47 +113,34 @@ Everything is Blood except one Rust static library with a small C interface. It 
 
 ## Security boundary
 
-The worker is treated as untrusted. It has no credentials, and the server checks the shape, size, run ID, tool name and call ID of everything it sends. Any violation ends the execution and kills the worker.
+The worker is treated as untrusted. It has no credentials, and the server checks everything it sends:
 
-The worker confines itself with Ibex's strict OS sandbox before it reads any input, and exits if any step fails. The sandbox closes inherited file descriptors except stdio, clears the environment, disables core dumps, sets `PR_SET_NO_NEW_PRIVS`, sets `RLIMIT_NOFILE` to 0 and installs a seccomp-bpf allowlist that blocks `open`, `socket`, `connect`, `execve`, executable mappings and signals to other processes. Execution never falls back to running in the server process.
+- Only `initToolsResult`, `toolCall`, `cancelTool`, `runResult` and `error` messages are accepted, each with a fixed shape. Anything else, an unknown run ID, a call ID used earlier in the execution or a message over 8 MiB ends the execution and kills the worker.
+- Replies to a cancelled call are dropped, never sent to the worker.
+- Calls to any tool other than `system1.decide`, or more than 32 calls, end the execution. The server validates every request and response itself and limits inference to 8 concurrent requests across all executions.
 
-To check a deployment, run this inside it:
+The worker confines itself with Ibex's strict OS sandbox before it reads any input, and exits if any step fails. Execution never falls back to running in the server process. The sandbox:
+
+- closes inherited file descriptors except stdio, clears the environment and disables core dumps;
+- sets `PR_SET_NO_NEW_PRIVS` and makes the process non-dumpable, so other processes of the same user can't read its memory or environment;
+- sets `RLIMIT_NOFILE` to 0 and installs a seccomp-bpf allowlist that blocks `open`, `socket`, `connect`, `execve`, executable mappings and signals to other processes.
+
+Ibex also reserves a hardened virtual address cage around the sandbox heap.
+
+The strict sandbox needs Linux with seccomp filters allowed. It needs no privileges, containers, Bubblewrap or Docker-in-Docker. To check a deployment, run this inside it:
 
 ```sh
 IBEX_TEST_SECRET=1 sistem-krv --sandbox-selftest
 ```
 
-It prints `ok: strict OS sandbox active (linux-seccomp-allowlist)` and exits with status 0 if the sandbox works there. If it fails, every `execute` call fails too.
+It exits with status 0 and prints `ok: strict OS sandbox active (linux-seccomp-allowlist)` if the sandbox works there. If it fails, every `execute` call fails too.
 
-Limitations, the same as in sistem-jedan:
+### Limitations
 
-- A worker can use CPU until the deadline or the fuel limit.
-- The memory limit covers the sandbox heap only, not the whole worker process.
-
-## Differences from sistem-jedan
-
-- **Names.** The binary, server name, error prefix and config directory are `sistem-krv`.
-- **Platforms.** Only x86_64 Linux is supported, because it is the only platform the full test suite has run on.
-- **Connections.** Each request opens a new connection. sistem-jedan reuses idle ones, so consecutive decisions there skip a TLS handshake.
-- **Library error text.** JSON errors omit the `at line N column M` suffix. TOML syntax errors give the same line number in different words. If a client's first message isn't a request, the startup error describes it more briefly.
-- **Array forms.** sistem-jedan also accepts config tables, questions and responses written as arrays of their fields in order, an accident of its parser. sistem-krv rejects them.
-- **Numbers.** A decimal with many digits can differ in its last digit, because serde's default parser isn't exactly rounded.
-
-## Development
-
-```sh
-nix develop
-stage
-blood check
-blood test blood-ibex
-blood test sistem-krv
-nix flake check
-nix run .#diff
-```
-
-`stage` builds the native library and copies it and Blood's packages into the workspace; run it once, and again after changing `native`. Compiler and packages must come from the same Blood commit, which `flake.nix` pins.
-
-`nix run .#diff` runs sistem-jedan and sistem-krv side by side against a local mock of the Decisions API and compares output, errors, exit codes and leftover processes. Pass suite names (`config`, `mcp`, `language`, `limits`, `decisions`, `network`, `lifecycle`) to run only those. The allowed differences are the patterns at the top of `tests/diff.py`.
+- The strict sandbox has passed its self-test on a NixOS x86_64 host, the only platform tested. It hasn't been run on Railway.
+- The sandbox can't stop a worker from using CPU or writing to its stdout and stderr until the deadline. The server reads at most 8 MiB per message, and at most 4 KiB of stderr when a worker crashes.
+- Memory is limited for the sandbox heap only. The worker process itself has no memory limit beyond the host's or the container's.
+- Each execution starts a new process, which adds a few milliseconds of startup.
 
 ## Examples
 
@@ -188,3 +188,28 @@ const settled = await Promise.allSettled(items.map((item) =>
 ));
 return settled.map((s) => s.status === "fulfilled" ? s.value.answers.relevant : { error: s.reason.message });
 ```
+
+## Differences from sistem-jedan
+
+- **Names.** The binary, server name, error prefix and config directory are `sistem-krv`.
+- **Platforms.** Only x86_64 Linux is supported, because it is the only platform the full test suite has run on.
+- **Connections.** Each request opens a new connection. sistem-jedan reuses idle ones, so consecutive decisions there skip a TLS handshake.
+- **Library error text.** JSON errors omit the `at line N column M` suffix. TOML syntax errors give the same line number in different words. If a client's first message isn't a request, the startup error describes it more briefly.
+- **Array forms.** sistem-jedan also accepts config tables, questions and responses written as arrays of their fields in order, an accident of its parser. sistem-krv rejects them.
+- **Numbers.** A decimal with many digits can differ in its last digit, because serde's default parser isn't exactly rounded.
+
+## Development
+
+```sh
+nix develop
+stage
+blood check
+blood test blood-ibex
+blood test sistem-krv
+nix flake check
+nix run .#diff
+```
+
+`stage` builds the native library and copies it and Blood's packages into the workspace; run it once, and again after changing `native`. Compiler and packages must come from the same Blood commit, which `flake.nix` pins.
+
+`nix run .#diff` runs sistem-jedan and sistem-krv side by side against a local mock of the Decisions API and compares output, errors, exit codes and leftover processes. Pass suite names (`config`, `mcp`, `language`, `limits`, `decisions`, `network`, `lifecycle`) to run only those. The allowed differences are the patterns at the top of `tests/diff.py`.
