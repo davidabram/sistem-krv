@@ -1,0 +1,133 @@
+namespace blood_mcp
+
+const MAX_LINE_BYTES: u64 = 16777216
+
+struct Request {
+    id: jsonrpc.Id
+    method: str
+    params: Option<std.json.Value>
+}
+
+enum Incoming {
+    Call { request: Request },
+    Notify { method: str, params: Option<std.json.Value> },
+    Reply,
+    Invalid,
+    Ignored,
+}
+
+struct Lines {
+    buffer: std.bytes.Bytes
+    scanned: u64 = 0
+    oversized: bool = false
+}
+
+fn next_message(mut lines: Lines) -> Option<Incoming> needs { std.sys.Stdio } {
+    loop {
+        let end = lines.buffer.view_of().find_byte(lines.scanned, lines.buffer.len(), '\n')
+        if end < lines.buffer.len() {
+            let message = if lines.oversized { Incoming.Ignored } else { parse(lines.buffer.view_of()[0..end]) }
+            lines.buffer.consume(end + 1)
+            lines.scanned = 0
+            lines.oversized = false
+            if message is .Ignored { continue }
+            return .Some(message)
+        }
+        lines.scanned = end
+        if end > MAX_LINE_BYTES {
+            lines.buffer.clear()
+            lines.scanned = 0
+            lines.oversized = true
+        }
+        if (std.sys.Stdio.read_in(mut lines.buffer) ?? 0) == 0 { return .None }
+    }
+}
+
+fn parse(line: [u8]) -> Incoming {
+    let from: u64 = if line.len >= 3 && line[0] == 239 && line[1] == 187 && line[2] == 191 { 3 } else { 0 }
+    let message = try { jsonrpc.parse_message_bytes(line[from..line.len])? } catch {
+        jsonrpc.Error { kind, .. } => {
+            if kind is .ParseError | .PayloadTooLarge { return .Ignored }
+            let .Some(found) = without_null_params(line[from..line.len]) else { return .Invalid }
+            found
+        }
+    }
+    match message {
+        .Request { request } => {
+            if request.id.is_null() { return .Invalid }
+            let .Some(params) = read_params(request.params) else { return .Invalid }
+            .Call { request: Request { id: request.id, method: request.method, params } }
+        }
+        .Notification { notification } => {
+            let .Some(params) = read_params(notification.params) else { return .Invalid }
+            .Notify { method: notification.method, params }
+        }
+        .Response { .. } => .Reply
+    }
+}
+
+fn without_null_params(line: [u8]) -> Option<jsonrpc.Message> {
+    try {
+        let value = std.json.Value.parse_bytes(line)?
+        let .Object { keys, values } = value else { return .None }
+        let kept = std.json.object()
+        for i in 0..keys.len() {
+            if keys[i] != "params" || !values[i].is_null() { kept.push(keys[i], values[i]) }
+        }
+        .Some(jsonrpc.parse_message(std.json.ObjectBuilder.finish(move kept).encode())?)
+    } catch {
+        std.json.Bad { .. } => .None
+        jsonrpc.Error { .. } => .None
+    }
+}
+
+fn read_params(raw: Option<str>) -> Option<Option<std.json.Value>> {
+    let .Some(text) = raw else { return .Some(.None) }
+    let params = std.json.Value.parse(text) catch { std.json.Bad { .. } => return .None }
+    if !params.is_object() { return .None }
+    match params.get_view("_meta") {
+        .Some(meta) if !meta.is_object() && !meta.is_null() => .None
+        _ => .Some(.Some(params))
+    }
+}
+
+fn request_id(params: Option<std.json.Value>) -> Option<jsonrpc.Id> {
+    let id = member(params, "requestId")?
+    match id {
+        .Str { value } => .Some(jsonrpc.Id.str(value.clone()))
+        _ => .Some(jsonrpc.Id.int(id.as_i64()?))
+    }
+}
+
+fn respond(id: jsonrpc.Id, result: str) -> bool needs { std.sys.Stdio } {
+    let out = opened(id)
+    out.push_str(",\"result\":")
+    out.push_str(result)
+    send(mut out)
+}
+
+fn refuse(id: jsonrpc.Id, error: jsonrpc.RpcError) -> bool needs { std.sys.Stdio } {
+    let out = opened(id)
+    out.push_str(",\"error\":")
+    jsonrpc.encode_rpc_error_object_into(error, mut out)
+    send(mut out)
+}
+
+fn refuse_invalid() -> bool needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"error\":")
+    jsonrpc.encode_rpc_error_object_into(jsonrpc.RpcError.new(jsonrpc.ERR_INVALID_REQUEST, "Invalid request"), mut out)
+    send(mut out)
+}
+
+fn opened(id: jsonrpc.Id) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"jsonrpc\":\"2.0\",\"id\":")
+    jsonrpc.encode_id_into(id, mut out)
+    out
+}
+
+fn send(mut out: std.bytes.Bytes) -> bool needs { std.sys.Stdio } {
+    out.push_str("}\n")
+    std.sys.Stdio.write_out_or_broken_pipe(out) ?? false
+}

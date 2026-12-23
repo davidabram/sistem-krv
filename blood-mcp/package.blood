@@ -1,4 +1,7 @@
 Package {
     name: "blood_mcp"
     src: "."
+    deps: [
+        Dep { name: "jsonrpc" }
+    ]
 }

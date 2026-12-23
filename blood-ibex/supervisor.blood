@@ -294,7 +294,7 @@ fn next_message(mut pipes: Pipes) -> Option<Message> fails { Failure } {
 
 fn read_message(line: [u8]) -> Message fails { Failure } {
     let frame = json.parse(line) catch { json.Invalid { message } => fail violation(message) }
-    let kind = json.text(frame, "type") ?? ""
+    let kind = text(frame, "type") ?? ""
     let message = if kind == "initToolsResult" { ready(frame) }
         else if kind == "toolCall" { tool_call(frame) }
         else if kind == "cancelTool" { cancel_tool(frame) }
@@ -303,36 +303,45 @@ fn read_message(line: [u8]) -> Message fails { Failure } {
         else { fail violation("unknown message type ${quoted(kind)}") }
     let .Some(found) = message else { fail violation("malformed $kind message") }
     if !(found is .Ready { .. } | .Problem { .. }) {
-        let run = json.text(frame, "runId") ?? ""
+        let run = text(frame, "runId") ?? ""
         if run != RUN_ID { fail violation("unknown run ID ${quoted(run)}") }
     }
     found
 }
 
+fn text(value: std.json.Value, name: str) -> Option<str> { value.get_view(name)?.as_str() }
+
+fn succeeded(report: std.json.Value) -> bool {
+    match report.get_view("ok") {
+        .Some(ok) => ok.as_bool() ?? false
+        .None => false
+    }
+}
+
 fn ready(frame: std.json.Value) -> Option<Message> {
-    .Some(Message.Ready { ok: json.flag(frame, "ok")?, tools: json.count(frame, "toolCount")? })
+    .Some(Message.Ready { ok: frame.get_view("ok")?.as_bool()?, tools: frame.get_view("toolCount")?.as_u64()? })
 }
 
 fn tool_call(frame: std.json.Value) -> Option<Message> {
     .Some(Message.Call {
-        id: json.count(frame, "callId")?,
-        generation: json.count(frame, "runGeneration")?,
-        tool: json.text(frame, "tool")?,
-        arguments: json.member(frame, "args")?.to_owned(),
+        id: frame.get_view("callId")?.as_u64()?,
+        generation: frame.get_view("runGeneration")?.as_u64()?,
+        tool: frame.get_view("tool")?.as_str()?,
+        arguments: frame.get_view("args")?.to_owned(),
     })
 }
 
 fn cancel_tool(frame: std.json.Value) -> Option<Message> {
-    .Some(Message.Cancel { id: json.count(frame, "callId")? })
+    .Some(Message.Cancel { id: frame.get_view("callId")?.as_u64()? })
 }
 
 fn run_result(frame: std.json.Value) -> Option<Message> {
-    let _ = json.flag(frame, "ok")?
+    let _ = frame.get_view("ok")?.as_bool()?
     .Some(Message.Finished { report: frame.clone() })
 }
 
 fn problem(frame: std.json.Value) -> Option<Message> {
-    .Some(Message.Problem { code: json.text(frame, "code")?, message: json.text(frame, "message")? })
+    .Some(Message.Problem { code: frame.get_view("code")?.as_str()?, message: frame.get_view("message")?.as_str()? })
 }
 
 fn begin(message: Message) fails { Failure } {
@@ -350,16 +359,16 @@ fn admit(id: u64, name: str, tool: Tool, limits: Limits, seen: Vec<u64>) fails {
 }
 
 fn finish(report: std.json.Value, limits: Limits, script: Script) -> std.json.Value fails { Failure } {
-    if json.member(report, "error") is .Some(error) {
+    if report.get_view("error") is .Some(error) {
         if !(error is .Null) {
-            if (json.text(error, "kind") ?? "") == "deadline_exceeded" { fail timed_out(script) }
-            fail failed(truncated(json.text(error, "message") ?? ""))
+            if (text(error, "kind") ?? "") == "deadline_exceeded" { fail timed_out(script) }
+            fail failed(truncated(text(error, "message") ?? ""))
         }
     }
-    if !(json.flag(report, "ok") ?? false) { fail violation("failed run without an error") }
-    let summary = json.text(report, "resultSummary") ?? ""
+    if !succeeded(report) { fail violation("failed run without an error") }
+    let summary = text(report, "resultSummary") ?? ""
     if summary == "undefined" { fail failed("no value returned; use `return`") }
-    let .Some(result) = json.member(report, "result") else {
+    let .Some(result) = report.get_view("result") else {
         fail failed("result is not JSON-serializable: ${truncated(summary)}")
     }
     if json.encode(result).len() > limits.result_bytes {

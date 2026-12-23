@@ -4,6 +4,7 @@ Workspace {
         "blood-mcp",
         "sistem-krv",
         "pkg/http",
+        "pkg/jsonrpc",
         "pkg/schedule",
         "pkg/tls",
         "pkg/tls/io",

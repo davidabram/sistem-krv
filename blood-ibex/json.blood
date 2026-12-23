@@ -213,28 +213,6 @@ pub fn float_text(value: f64) -> str {
     if text.contains("e-") { text } else { text.replace("e", "e+") }
 }
 
-pub fn member(value: std.json.Value, name: str) -> Option<view std.json.Value> {
-    if value is .Object { keys, values } {
-        for i in 0..keys.len() {
-            let last = keys.len() - 1 - i
-            if keys[last] == name { return .Some(values[last]) }
-        }
-    }
-    .None
-}
-
-pub fn text(value: std.json.Value, name: str) -> Option<str> {
-    if member(value, name)? is .Str { value } { .Some(value.clone()) } else { .None }
-}
-
-pub fn flag(value: std.json.Value, name: str) -> Option<bool> {
-    if member(value, name)? is .Bool { value } { .Some(value) } else { .None }
-}
-
-pub fn count(value: std.json.Value, name: str) -> Option<u64> {
-    if member(value, name)? is .Number { value } { .Some(std.num.parse_u64(value.text) ?? return .None) } else { .None }
-}
-
 pub fn encode(value: std.json.Value) -> str {
     let out = std.bytes.Bytes.new()
     write(mut out, value)
@@ -278,4 +256,20 @@ fn sorted_keys(keys: buf<str>) -> Vec<u64> {
         if i + 1 == order.len() || keys[order[i]] != keys[order[i + 1]] { last.push(order[i]) }
     }
     last
+}
+
+pub fn plain_float(value: f64) -> str {
+    if value.is_nan() { return "NaN" }
+    if value.is_infinite() { return if value < 0.0 { "-inf" } else { "inf" } }
+    let text = ""
+    text.push_f64_shortest(value)
+    let sign = if text.starts_with("-") { "-" } else { "" }
+    let parts = text.replace("-", "~").split("e")
+    if parts.len() < 2 { return text }
+    let mantissa = parts[0]
+    let exponent = parts[1]
+    let digits = mantissa.replace("~", "").replace(".", "")
+    let power = std.num.parse_u64(exponent.replace("~", "").replace("+", "")) ?? 0
+    if exponent.starts_with("~") { return "${sign}0.${"0".repeat(power - 1)}$digits" }
+    "$sign$digits${"0".repeat(power + 1 - digits.len())}.0"
 }

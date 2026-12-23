@@ -2,13 +2,15 @@ namespace blood_ibex
 
 const READY: str = r#"read -r a; echo '{"type":"initToolsResult","id":"init","ok":true,"toolCount":1}'; read -r b; "#
 
+fn set(arguments: std.json.Value, name: str) -> bool { arguments.get_view(name) is .Some(_) }
+
 layer Echo: Tools needs { std.tasks.Tasks } {
     fn call(arguments: std.json.Value, cancel: std.tasks.CancelToken) -> std.Result<str, str> {
-        if json.flag(arguments, "wait") ?? false {
+        if set(arguments, "wait") {
             cancel.wait()
             return .Err("cancelled")
         }
-        if json.flag(arguments, "bad") ?? false { return .Err("bad") }
+        if set(arguments, "bad") { return .Err("bad") }
         .Ok(json.encode(arguments))
     }
 }

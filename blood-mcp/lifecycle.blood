@@ -1,0 +1,113 @@
+namespace blood_mcp
+
+const VERSIONS: [str; 5] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25", "2026-07-28"]
+const NEWEST_HANDSHAKE: str = "2025-11-25"
+const STATELESS: str = "2026-07-28"
+const VERSION_KEY: str = "io.modelcontextprotocol/protocolVersion"
+const CAPABILITIES_KEY: str = "io.modelcontextprotocol/clientCapabilities"
+const ERR_UNSUPPORTED_VERSION: i32 = -32022
+
+pub struct Server {
+    pub name: str
+    pub version: str
+    pub tools: str
+}
+
+struct Session {
+    version: Option<str> = .None
+    stateless: bool = false
+}
+
+enum Step {
+    Answer { result: str },
+    Refuse { error: jsonrpc.RpcError },
+    Call { name: str, arguments: Option<std.json.Value>, stateless: bool },
+}
+
+fn member(value: Option<std.json.Value>, name: str) -> Option<std.json.Value> {
+    .Some(value?.get_view(name)?.to_owned())
+}
+
+fn text(value: Option<std.json.Value>, name: str) -> Option<str> { member(value, name)?.as_str() }
+
+fn requested_version(request: Request) -> Option<str> { text(member(request.params, "_meta"), VERSION_KEY) }
+
+fn handshake_version(request: Request) -> Option<str> {
+    if request.method != "initialize" { return .None }
+    let client = member(request.params, "clientInfo")
+    let _ = text(client, "name")?
+    let _ = text(client, "version")?
+    if !member(request.params, "capabilities")?.is_object() { return .None }
+    text(request.params, "protocolVersion")
+}
+
+fn missing_metadata(request: Request) -> Option<jsonrpc.RpcError> {
+    let missing = ""
+    if requested_version(request) is .None { missing = VERSION_KEY }
+    let capabilities = member(member(request.params, "_meta"), CAPABILITIES_KEY)
+    if !(capabilities is .Some(.Object { .. })) {
+        missing = if missing == "" { CAPABILITIES_KEY } else { "$missing, $CAPABILITIES_KEY" }
+    }
+    if missing == "" { return .None }
+    .Some(jsonrpc.RpcError.invalid_params("request _meta is missing or has malformed required fields: $missing"))
+}
+
+fn unsupported_version(request: Request) -> Option<jsonrpc.RpcError> {
+    let requested = requested_version(request)?
+    if is_supported(requested) { return .None }
+    let data = "{\"requested\":${std.json.encode(requested)},\"supported\":${supported()}}"
+    .Some(jsonrpc.RpcError { code: ERR_UNSUPPORTED_VERSION, message: "Unsupported protocol version", data: .Some(data) })
+}
+
+fn is_supported(version: str) -> bool {
+    for known in VERSIONS { if known == version { return true } }
+    false
+}
+
+fn supported() -> str {
+    let list: Vec<str> = []
+    for version in VERSIONS { list.push(version.clone()) }
+    std.json.encode(list)
+}
+
+fn handle(server: Server, mut session: Session, request: Request) -> Step {
+    if handshake_version(request) is .Some(version) { return initialize(server, mut session, version) }
+    if unsupported_version(request) is .Some(error) { return .Refuse { error } }
+    let requested = requested_version(request) ?? ""
+    let version = if requested == "" { session.version.clone() ?? "" } else { requested.clone() }
+    let discover = request.method == "server/discover" && request.params is .Some(_)
+    let inline = discover || session.stateless || requested >= STATELESS
+    if inline {
+        if missing_metadata(request) is .Some(error) { return .Refuse { error } }
+    }
+    let modern = version >= STATELESS
+    if discover { return .Answer { result: discovery(server) } }
+    if request.method == "ping" && !inline && !modern { return .Answer { result: "{}" } }
+    if request.method == "tools/list" {
+        let hints = if modern { "\"resultType\":\"complete\",\"ttlMs\":0,\"cacheScope\":\"private\"," } else { "" }
+        return .Answer { result: "{$hints\"tools\":${server.tools}}" }
+    }
+    if request.method == "tools/call" && text(request.params, "name") is .Some(name) {
+        let arguments = member(request.params, "arguments")
+        if arguments is .None | .Some(.Null | .Object { .. }) {
+            return .Call { name, arguments, stateless: modern }
+        }
+    }
+    .Refuse { error: jsonrpc.RpcError.new(jsonrpc.ERR_METHOD_NOT_FOUND, request.method.clone()) }
+}
+
+fn initialize(server: Server, mut session: Session, requested: str) -> Step {
+    let version = if requested < STATELESS && is_supported(requested) { requested.clone() } else { NEWEST_HANDSHAKE }
+    session.version = .Some(version.clone())
+    .Answer { result: "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{}},\"serverInfo\":${identity(server)}}" }
+}
+
+fn discovery(server: Server) -> str {
+    let versions = supported()
+    let about = "\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${identity(server)}}"
+    "{\"resultType\":\"complete\",\"supportedVersions\":$versions,\"capabilities\":{\"tools\":{}},\"ttlMs\":0,\"cacheScope\":\"private\",$about}"
+}
+
+fn identity(server: Server) -> str {
+    "{\"name\":${std.json.encode(server.name)},\"version\":${std.json.encode(server.version)}}"
+}

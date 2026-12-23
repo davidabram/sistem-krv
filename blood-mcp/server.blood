@@ -1,1 +1,212 @@
 namespace blood_mcp
+
+const DRAIN_NS: u64 = 5000000000
+
+pub enum Outcome {
+    Structured { json: str },
+    Failed { message: str },
+}
+
+pub shareable service Handler {
+    fn call(name: str, arguments: Option<std.json.Value>, cancel: std.tasks.CancelToken) -> std.Result<Outcome, jsonrpc.RpcError>;
+}
+
+@derive(Eq, Show)
+pub struct InitializeError { pub message: str }
+
+enum Event {
+    Arrived { message: Incoming },
+    Finished { serial: u64, outcome: std.Result<Outcome, jsonrpc.RpcError> },
+    Closed,
+}
+
+linear struct Job {
+    serial: u64
+    name: str
+    arguments: Option<std.json.Value>
+    cancel: std.tasks.CancelSource
+}
+
+linear struct Open {
+    serial: u64
+    id: jsonrpc.Id
+    stateless: bool
+    cancel: std.tasks.CancelSource
+}
+
+pub fn serve(server: Server)
+    needs { Handler, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks }
+    fails { InitializeError } {
+    let lines = Lines { buffer: std.bytes.Bytes.new() }
+    let session = Session {}
+    let first = start(server, mut session, mut lines)?
+    if first is .Some(request) && !session.stateless {
+        if handle(server, mut session, request) is .Answer { result } && !respond(request.id, result) { fail unsent() }
+        first = .None
+    }
+    let events: std.sync.Channel<Event> = std.sync.Channel.new(0)
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.new(0)
+    let input: std.sync.Channel<Lines> = std.sync.Channel.new(1)
+    let _ = input.try_send(move lines)
+    let open: Vec<Open> = std.Vec.new_linear()
+    scope {
+        let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = std.Vec.new_linear()
+        tasks.push_linear(fork { read(input, events) })
+        let running: u64 = 0
+        let serial: u64 = 0
+        let closing: Option<u64> = .None
+        let pending = first
+        loop {
+            if pending is .Some(request) {
+                match handle(server, mut session, request) {
+                    .Answer { result } => { let _ = respond(request.id, result) }
+                    .Refuse { error } => { let _ = refuse(request.id, error) }
+                    .Call { name, arguments, stateless } => {
+                        let source = std.tasks.CancelSource.new()
+                        serial += 1
+                        running += 1
+                        if running >= tasks.len_linear() { tasks.push_linear(fork { work(jobs, events) }) }
+                        match jobs.try_send(move Job { serial, name, arguments, cancel: source.share() }) {
+                            .Ok(()) => ()
+                            .Err(.Full { item }) | .Err(.Closed { item }) => drop_job(move item)
+                        }
+                        open.push_linear(move Open { serial, id: request.id, stateless, cancel: move source })
+                    }
+                }
+            }
+            pending = .None
+            if closing is .Some(_) && open.len_linear() == 0 { break }
+            let event = match closing {
+                .None => events.recv() catch { std.sync.ChannelClosed {} => break }
+                .Some(end) => {
+                    let now = std.sys.Clock.now()
+                    if now >= end { break }
+                    match events.recv_timeout(end - now) {
+                        .Ok(event) => event
+                        .Err(_) => break
+                    }
+                }
+            }
+            match event {
+                .Closed => closing = .Some(std.sys.Clock.now() + DRAIN_NS)
+                .Finished { serial: done, outcome } => {
+                    running -= 1
+                    finish(mut open, done, outcome)
+                }
+                .Arrived { message } => match message {
+                    .Call { request } => pending = .Some(request)
+                    .Notify { method, params } => {
+                        if method == "notifications/cancelled" && request_id(params) is .Some(id) { cancel(mut open, id) }
+                    }
+                    .Invalid => { let _ = refuse_invalid() }
+                    .Reply | .Ignored => ()
+                }
+            }
+        }
+        for i in 0..open.len_linear() { open.view_linear()[i].cancel.cancel() }
+        jobs.close()
+        tasks.drain_with() { move task => std.tasks.Task.join_ok(move task) }
+    }
+    open.drain_with() { move call => drop_open(move call) }
+    std.sync.Channel.close_drain(move jobs) { move job => drop_job(move job) }
+    std.sync.Channel.release(move input)
+    std.sync.Channel.release(move events)
+}
+
+fn start(server: Server, mut session: Session, mut lines: Lines) -> Option<Request>
+    needs { std.sys.Stdio }
+    fails { InitializeError } {
+    loop {
+        let .Some(message) = next_message(mut lines) else {
+            fail InitializeError { message: "connection closed: initialize request" }
+        }
+        let sent = match message {
+            .Call { request } => {
+                if request.method == "ping" { respond(request.id, "{}") }
+                else if handshake_version(request) is .Some(_) { return .Some(request) }
+                else if missing_metadata(request) is .Some(error) { refuse(request.id, error) }
+                else if unsupported_version(request) is .Some(error) { refuse(request.id, error) }
+                else if request.method == "server/discover" { respond(request.id, discovery(server)) }
+                else {
+                    session.stateless = true
+                    return .Some(request)
+                }
+            }
+            .Invalid => refuse_invalid()
+            .Notify { method, .. } => fail unexpected("notification $method")
+            .Reply | .Ignored => fail unexpected("response")
+        }
+        if !sent { fail unsent() }
+    }
+}
+
+fn unsent() -> InitializeError {
+    InitializeError { message: "Broken pipe (os error 32), when sending initialize response" }
+}
+
+fn unexpected(found: str) -> InitializeError {
+    InitializeError { message: "expect initialized request, but received: $found" }
+}
+
+fn read(input: std.sync.Channel<Lines>, events: std.sync.Channel<Event>) needs { std.sys.Stdio } {
+    let lines = input.recv() catch { std.sync.ChannelClosed {} => return }
+    while next_message(mut lines) is .Some(message) { let _ = events.try_send(Event.Arrived { message }) }
+    let _ = events.try_send(Event.Closed)
+}
+
+fn work(jobs: std.sync.Channel<Job>, events: std.sync.Channel<Event>) needs { Handler } {
+    loop {
+        let job = jobs.recv() catch { std.sync.ChannelClosed {} => return }
+        let Job { serial, name, arguments, cancel } = move job
+        let outcome = Handler.call(name, arguments, cancel.token())
+        std.tasks.CancelSource.close(move cancel)
+        let _ = events.try_send(Event.Finished { serial, outcome })
+    }
+}
+
+fn finish(mut open: Vec<Open>, serial: u64, outcome: std.Result<Outcome, jsonrpc.RpcError>) needs { std.sys.Stdio } {
+    let calls = open.view_linear()
+    let at: u64 = 0
+    while at < calls.len && calls[at].serial != serial { at += 1 }
+    if at == calls.len { return }
+    let _ = match outcome {
+        .Ok(result) => respond(calls[at].id, tool_result(result, calls[at].stateless))
+        .Err(error) => refuse(calls[at].id, error)
+    }
+    remove(mut open, at)
+}
+
+fn cancel(mut open: Vec<Open>, id: jsonrpc.Id) {
+    let calls = open.view_linear()
+    let at: u64 = 0
+    while at < calls.len && calls[at].id != id { at += 1 }
+    if at == calls.len { return }
+    calls[at].cancel.cancel()
+    remove(mut open, at)
+}
+
+fn remove(mut open: Vec<Open>, at: u64) {
+    try { drop_open(open.remove(at)?) } catch { std.NotFound { .. } => () }
+}
+
+fn drop_open(move call: Open) {
+    let Open { cancel, .. } = move call
+    std.tasks.CancelSource.close(move cancel)
+}
+
+fn drop_job(move job: Job) {
+    let Job { cancel, .. } = move job
+    std.tasks.CancelSource.close(move cancel)
+}
+
+fn tool_result(outcome: Outcome, stateless: bool) -> str {
+    let kind = if stateless { "\"resultType\":\"complete\"," } else { "" }
+    match outcome {
+        .Structured { json } => {
+            "{$kind\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(json)}}],\"structuredContent\":$json,\"isError\":false}"
+        }
+        .Failed { message } => {
+            "{$kind\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(message)}}],\"isError\":true}"
+        }
+    }
+}
