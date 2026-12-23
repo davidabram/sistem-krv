@@ -1,6 +1,6 @@
 # sistem-krv: implementation plan
 
-Status: **approved; implementation in progress.** Decisions D1–D5 were settled as recommended.
+Status: **implemented.** Decisions D1–D5 were settled as recommended. One design change: the Decisions client does not use Blood's `http.Tls` service; it opens its own connection and passes bytes through the rustls adapter. The README describes the result.
 
 sistem-krv ports sistem-jedan's `ibex` branch (PR #7) to Blood, with the same functionality, limits, isolation and observable behaviour. Ibex stays as the JavaScript/TypeScript engine.
 
