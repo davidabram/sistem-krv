@@ -1,0 +1,259 @@
+namespace blood_ibex.json
+
+const MAX_DEPTH: u64 = 128
+
+@derive(Eq, Show)
+pub struct Invalid { pub message: str }
+
+fn invalid(message: str) -> Invalid { Invalid { message: message.clone() } }
+
+pub fn parse(src: [u8]) -> std.json.Value fails { Invalid } {
+    let at: u64 = 0
+    let value = read_value(src, mut at, MAX_DEPTH)?
+    skip_space(src, mut at)
+    if at < src.len { fail invalid("trailing characters") }
+    value
+}
+
+fn skip_space(src: [u8], mut at: u64) {
+    while at < src.len && (src[at] == ' ' || src[at] == '\n' || src[at] == '\t' || src[at] == '\r') { at += 1 }
+}
+
+fn read_value(src: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Invalid } {
+    skip_space(src, mut at)
+    if at >= src.len { fail invalid("EOF while parsing a value") }
+    let c = src[at]
+    if c == '"' {
+        at += 1
+        return std.json.Value.Str { value: read_string(src, mut at)? }
+    }
+    if c == '[' || c == '{' {
+        if depth <= 1 { fail invalid("recursion limit exceeded") }
+        at += 1
+        return if c == '[' { read_list(src, mut at, depth - 1)? } else { read_object(src, mut at, depth - 1)? }
+    }
+    if c == '-' || is_digit(c) {
+        return std.json.Value.Number { value: std.json.Number { text: read_number(src, mut at)? } }
+    }
+    if c == 'n' {
+        read_word(src, mut at, "null")?
+        return std.json.Value.Null
+    }
+    if c == 't' {
+        read_word(src, mut at, "true")?
+        return std.json.Value.Bool { value: true }
+    }
+    if c == 'f' {
+        read_word(src, mut at, "false")?
+        return std.json.Value.Bool { value: false }
+    }
+    fail invalid("expected value")
+}
+
+fn read_word(src: [u8], mut at: u64, word: str) fails { Invalid } {
+    for expected in std.bytes.of_str(word) {
+        if at >= src.len { fail invalid("EOF while parsing a value") }
+        if src[at] != expected { fail invalid("expected ident") }
+        at += 1
+    }
+}
+
+fn read_list(src: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Invalid } {
+    let items: buf<std.json.Value> = std.buf.new()
+    loop {
+        skip_space(src, mut at)
+        if at >= src.len { fail invalid("EOF while parsing a list") }
+        if src[at] == ']' { break }
+        if items.len() > 0 {
+            if src[at] != ',' { fail invalid("expected `,` or `]`") }
+            at += 1
+            skip_space(src, mut at)
+            if at < src.len && src[at] == ']' { fail invalid("trailing comma") }
+        }
+        items.push(read_value(src, mut at, depth)?)
+    }
+    at += 1
+    std.json.Value.List { items }
+}
+
+fn read_object(src: [u8], mut at: u64, depth: u64) -> std.json.Value fails { Invalid } {
+    let keys: buf<str> = std.buf.new()
+    let values: buf<std.json.Value> = std.buf.new()
+    loop {
+        skip_space(src, mut at)
+        if at >= src.len { fail invalid("EOF while parsing an object") }
+        if src[at] == '}' { break }
+        if keys.len() > 0 {
+            if src[at] != ',' { fail invalid("expected `,` or `}`") }
+            at += 1
+            skip_space(src, mut at)
+            if at >= src.len { fail invalid("EOF while parsing a value") }
+            if src[at] == '}' { fail invalid("trailing comma") }
+        }
+        if src[at] != '"' { fail invalid("key must be a string") }
+        at += 1
+        keys.push(read_string(src, mut at)?)
+        skip_space(src, mut at)
+        if at >= src.len { fail invalid("EOF while parsing an object") }
+        if src[at] != ':' { fail invalid("expected `:`") }
+        at += 1
+        values.push(read_value(src, mut at, depth)?)
+    }
+    at += 1
+    std.json.Value.Object { keys, values }
+}
+
+fn read_string(src: [u8], mut at: u64) -> str fails { Invalid } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let from = at
+        while at < src.len && src[at] != '"' && src[at] != '\\' && src[at] >= ' ' { at += 1 }
+        out.push_bytes(src[from..at])
+        if at >= src.len { fail invalid("EOF while parsing a string") }
+        let c = src[at]
+        at += 1
+        if c == '"' { break }
+        if c != '\\' { fail invalid("control character (\\u0000-\\u001F) found while parsing a string") }
+        read_escape(src, mut at, mut out)?
+    }
+    std.bytes.Bytes.into_str(move out) catch { std.Malformed { .. } => fail invalid("invalid unicode code point") }
+}
+
+fn read_escape(src: [u8], mut at: u64, mut out: std.bytes.Bytes) fails { Invalid } {
+    if at >= src.len { fail invalid("EOF while parsing a string") }
+    let c = src[at]
+    at += 1
+    if c == 'u' {
+        out.push_scalar(read_scalar(src, mut at)?)
+        return
+    }
+    out.push_byte(
+        if c == '"' || c == '\\' || c == '/' { c }
+        else if c == 'b' { 8 }
+        else if c == 'f' { 12 }
+        else if c == 'n' { '\n' }
+        else if c == 'r' { '\r' }
+        else if c == 't' { '\t' }
+        else { fail invalid("invalid escape") }
+    )
+}
+
+fn read_scalar(src: [u8], mut at: u64) -> u32 fails { Invalid } {
+    let high = read_hex(src, mut at)?
+    if high < 0xD800 || high > 0xDFFF { return high }
+    if high > 0xDBFF { fail invalid("lone leading surrogate in hex escape") }
+    for expected in b"\\u" {
+        if at >= src.len { fail invalid("EOF while parsing a string") }
+        if src[at] != expected { fail invalid("unexpected end of hex escape") }
+        at += 1
+    }
+    let low = read_hex(src, mut at)?
+    if low < 0xDC00 || low > 0xDFFF { fail invalid("lone leading surrogate in hex escape") }
+    0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00)
+}
+
+fn read_hex(src: [u8], mut at: u64) -> u32 fails { Invalid } {
+    if src.len - at < 4 { fail invalid("EOF while parsing a string") }
+    let .Some(unit) = std.json.decode_hex4(src, at) else { fail invalid("invalid escape") }
+    at += 4
+    unit
+}
+
+fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+
+fn read_digits(src: [u8], mut at: u64) fails { Invalid } {
+    if at >= src.len { fail invalid("EOF while parsing a value") }
+    if !is_digit(src[at]) { fail invalid("invalid number") }
+    while at < src.len && is_digit(src[at]) { at += 1 }
+}
+
+fn read_number(src: [u8], mut at: u64) -> str fails { Invalid } {
+    let from = at
+    let whole = true
+    if src[at] == '-' { at += 1 }
+    let first = at
+    read_digits(src, mut at)?
+    if src[first] == '0' && at > first + 1 { fail invalid("invalid number") }
+    if at < src.len && src[at] == '.' {
+        whole = false
+        at += 1
+        read_digits(src, mut at)?
+    }
+    if at < src.len && (src[at] == 'e' || src[at] == 'E') {
+        whole = false
+        at += 1
+        if at < src.len && (src[at] == '+' || src[at] == '-') { at += 1 }
+        read_digits(src, mut at)?
+    }
+    let text = std.sys.decode_utf8_lossy(src[from..at].to_vec())
+    if whole && is_integer(text) { return text }
+    let value = std.num.parse_f64(text) catch { std.Malformed { .. } => fail invalid("invalid number") }
+    if value.is_infinite() { fail invalid("number out of range") }
+    float_text(value)
+}
+
+fn is_integer(text: str) -> bool {
+    if text == "-0" { return false }
+    try {
+        if text.starts_with("-") { let _ = std.num.parse_i64(text)? } else { let _ = std.num.parse_u64(text)? }
+        true
+    } catch {
+        std.Malformed { .. } => false
+        std.Overflow { .. } => false
+    }
+}
+
+pub fn float_text(value: f64) -> str {
+    let text = ""
+    text.push_f64_shortest(value)
+    if text.ends_with("e-5") {
+        let digits = text.replace("e-5", "").replace(".", "").replace("-", "")
+        return if value < 0.0 { "-0.0000$digits" } else { "0.0000$digits" }
+    }
+    if text.contains("e-") { text } else { text.replace("e", "e+") }
+}
+
+pub fn encode(value: std.json.Value) -> str {
+    let out = std.bytes.Bytes.new()
+    write(mut out, value)
+    std.sys.decode_utf8_lossy(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn write(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Null => out.push_str("null")
+        .Bool { value } => out.push_str(if value { "true" } else { "false" })
+        .Number { value } => out.push_str(value.text)
+        .Str { value } => std.json.push_str(mut out, value)
+        .List { items } => {
+            out.push_byte('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push_byte(',') }
+                write(mut out, items[i])
+            }
+            out.push_byte(']')
+        }
+        .Object { keys, values } => {
+            out.push_byte('{')
+            let order = sorted_keys(keys)
+            for i in 0..order.len() {
+                if i > 0 { out.push_byte(',') }
+                std.json.push_str(mut out, keys[order[i]])
+                out.push_byte(':')
+                write(mut out, values[order[i]])
+            }
+            out.push_byte('}')
+        }
+    }
+}
+
+fn sorted_keys(keys: buf<str>) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() { order.push(i) }
+    order.sort_by() { (a: u64, b: u64) -> std.Ordering => keys[a].cmp(keys[b]) }
+    let last: Vec<u64> = []
+    for i in 0..order.len() {
+        if i + 1 == order.len() || keys[order[i]] != keys[order[i + 1]] { last.push(order[i]) }
+    }
+    last
+}

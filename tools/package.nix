@@ -89,6 +89,19 @@ let
     }
   );
 
+  units = stdenvNoCC.mkDerivation (
+    workspace
+    // {
+      name = "sistem-krv-units";
+      buildPhase = ''
+        runHook preBuild
+        blood test blood-ibex
+        runHook postBuild
+      '';
+      installPhase = "touch $out";
+    }
+  );
+
   selftest = runCommand "sistem-krv-selftest" { } ''
     IBEX_TEST_SECRET=1 ${app}/bin/sistem-krv --sandbox-selftest > $out
     grep -qx 'ok: strict OS sandbox active (linux-seccomp-allowlist)' $out
@@ -125,6 +138,7 @@ in
     native
     app
     selftest
+    units
     shell
     diff
     ;

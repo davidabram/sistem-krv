@@ -49,7 +49,7 @@
       });
 
       checks = forAllSystems (pkgs: {
-        inherit (parts pkgs) app selftest;
+        inherit (parts pkgs) app selftest units;
       });
 
       apps = forAllSystems (pkgs: {

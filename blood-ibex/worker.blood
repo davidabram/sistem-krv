@@ -1,0 +1,200 @@
+namespace blood_ibex
+
+pub const MAX_FRAME_BYTES: u64 = 8388608
+const RUN_ID: str = "execute"
+const START_LIMIT_NS: u64 = 10000000000
+
+@derive(Copy)
+pub struct Limits {
+    pub heap_bytes: u64
+    pub fuel: u64
+    pub result_bytes: u64
+    pub calls: u64
+    pub timeout_ms: u64
+}
+
+pub fn work(label: str, limits: Limits)
+    needs { Native, std.os.Libc, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } {
+    if Native.sandbox_harden() != 0 {
+        std.sys.Stdio.eprintln("$label: ${last_error()}")
+        std.os.exit(1)
+    }
+    let frames: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(0)
+    let output = std.sync.Mutex.new(0u8)
+    let reading = std.sync.WaitFlag.new()
+    let writing = std.sync.WaitFlag.new()
+    let written = std.sync.WaitFlag.new()
+    scope {
+        let reader = fork {
+            reading.notify_all()
+            read_frames(frames, output)
+        }
+        let writer = fork {
+            writing.notify_all()
+            write_events(output)
+            written.notify_all()
+        }
+        let code: u8 = try {
+            if !reading.wait_timeout(START_LIMIT_NS) || !writing.wait_timeout(START_LIMIT_NS) {
+                fail NativeError { message: "worker threads did not start" }
+            }
+            let session = session_limits(limits)?
+            check(Native.sandbox_lock())?
+            if serve(frames, output, session, limits)? { let _ = written.wait_timeout(std.u64.MAX) }
+            0
+        } catch {
+            NativeError { message } => {
+                std.sys.Stdio.eprintln("$label: $message")
+                1
+            }
+        }
+        std.os.exit(code)
+        std.tasks.Task.cancel(move reader)
+        std.tasks.Task.cancel(move writer)
+    }
+    std.sync.WaitFlag.close(move reading)
+    std.sync.WaitFlag.close(move writing)
+    std.sync.WaitFlag.close(move written)
+    let _ = std.sync.Mutex.into_inner(move output)
+    std.sync.Channel.release(move frames)
+}
+
+fn session_limits(limits: Limits) -> SessionLimits needs { std.sys.Clock, std.sys.Random } fails { NativeError } {
+    let seed: u64 = 0
+    let random = std.sys.Random.bytes(8) catch { std.os.Errno { .. } => fail NativeError { message: "no random seed" } }
+    for byte in random { seed = (seed << 8) | byte.to_u64() }
+    SessionLimits {
+        heap_bytes: limits.heap_bytes,
+        fuel: limits.fuel,
+        timeout_ms: limits.timeout_ms,
+        result_bytes: limits.result_bytes,
+        calls: limits.calls,
+        now_ms: std.sys.Clock.wall().ns / 1000000,
+        seed,
+    }
+}
+
+fn serve(
+    frames: std.sync.Channel<Vec<u8>>,
+    output: std.sync.Mutex<u8>,
+    session: SessionLimits,
+    limits: Limits,
+) -> bool needs { Native, std.sys.Stdio } fails { NativeError } {
+    try {
+        let first = frames.recv()?
+        let init = std.json.Cursor.new(first)
+        let tools = init.field("tools")?.raw()?
+        if Native.session_open(tools, session) != 0 {
+            send_error(output, "init_failed", last_error().message)
+            return false
+        }
+        send(output, r#"{"type":"initToolsResult","id":"init","ok":true,"toolCount":1}"#)
+        let second = frames.recv()?
+        let run = std.json.Cursor.new(second)
+        let code = run.field("code")?.as_str()?
+        let filename = run.field("filename")?.as_str()?
+        let fuel = std.num.min(run.field("fuelBudget")?.as_u64()?, limits.fuel)
+        let timeout = std.num.min(run.field("timeoutMs")?.as_u64()?, limits.timeout_ms)
+        check(Native.session_run(std.bytes.of_str(code), std.bytes.of_str(filename), fuel, timeout))?
+        true
+    } catch {
+        std.sync.ChannelClosed {} => false
+        std.json.Bad { .. } => {
+            send_error(output, "invalid_request", "malformed request")
+            false
+        }
+        _ => ?
+    }
+}
+
+fn read_frames(frames: std.sync.Channel<Vec<u8>>, output: std.sync.Mutex<u8>) needs { Native, std.sys.Stdio } {
+    let pending = std.bytes.Bytes.new()
+    let scanned: u64 = 0
+    loop {
+        let got = std.sys.Stdio.read_in(mut pending) ?? 0
+        if got == 0 { break }
+        loop {
+            let end = pending.view_of().find_byte(scanned, pending.len(), '\n')
+            scanned = end
+            if end == pending.len() { break }
+            accept(pending.view_of()[0..end], frames, output)
+            pending.consume(end + 1)
+            scanned = 0
+        }
+        if pending.len() > MAX_FRAME_BYTES {
+            send_error(output, "frame_too_large", "frame exceeds $MAX_FRAME_BYTES bytes")
+            break
+        }
+    }
+    Native.session_interrupt()
+    std.sync.Channel.close(frames)
+}
+
+fn accept(line: [u8], frames: std.sync.Channel<Vec<u8>>, output: std.sync.Mutex<u8>) needs { Native, std.sys.Stdio } {
+    try {
+        let frame = std.json.Cursor.new(line)
+        if frame.field("type")?.as_str()? != "toolResult" {
+            let _ = frames.try_send(line.to_vec())
+            return
+        }
+        let id = frame.field("callId")?.as_u64()?
+        let generation = frame.field("runGeneration")?.as_u64()?
+        let status = if frame.field("ok")?.as_bool()? {
+            Native.session_reply(id, generation, 1, frame.field("result")?.raw()?)
+        } else {
+            Native.session_reply(id, generation, 0, std.bytes.of_str(frame.field("error")?.as_str()?))
+        }
+        if status != 0 { send_error(output, "invalid_json", last_error().message) }
+    } catch {
+        std.json.Bad { .. } => send_error(output, "invalid_json", "malformed frame")
+    }
+}
+
+fn write_events(output: std.sync.Mutex<u8>) needs { Native, std.sys.Stdio } {
+    loop {
+        let event = Event {}
+        Native.event_wait(mut event)
+        let tool = std.Vec.zeroed_u8(event.tool_len)
+        let body = std.Vec.zeroed_u8(event.body_len)
+        Native.event_take(mut tool.view_of_mut(), mut body.view_of_mut())
+        let line = std.bytes.Bytes.with_capacity(event.body_len + 256)
+        if event.kind == EVENT_CALL {
+            line.push_str("{\"type\":\"toolCall\",\"runId\":\"$RUN_ID\",\"callId\":${event.call_id}")
+            line.push_str(",\"runGeneration\":${event.generation},\"tool\":")
+            std.json.push_str_bytes(mut line, tool)
+            line.push_str(",\"args\":")
+            line.push_bytes(body)
+            line.push_byte('}')
+            send_bytes(output, mut line)
+        } else if event.kind == EVENT_CANCEL {
+            send(output, "{\"type\":\"cancelTool\",\"runId\":\"$RUN_ID\",\"callId\":${event.call_id}}")
+        } else {
+            if body.len() == 0 { return }
+            line.push_str("{\"type\":\"runResult\",\"runId\":\"$RUN_ID\",")
+            line.push_bytes(body.view_of()[1..])
+            send_bytes(output, mut line)
+            return
+        }
+    }
+}
+
+fn send_error(output: std.sync.Mutex<u8>, code: str, message: str) needs { Native, std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"type\":\"error\",\"code\":\"$code\",\"message\":")
+    std.json.push_str(mut line, message)
+    line.push_byte('}')
+    send_bytes(output, mut line)
+}
+
+fn send(output: std.sync.Mutex<u8>, frame: str) needs { Native, std.sys.Stdio } {
+    let line = std.bytes.Bytes.new()
+    line.push_str(frame)
+    send_bytes(output, mut line)
+}
+
+fn send_bytes(output: std.sync.Mutex<u8>, mut line: std.bytes.Bytes) needs { Native, std.sys.Stdio } {
+    line.push_byte('\n')
+    output.with() { mut _ =>
+        try { std.sys.Stdio.write_out(line)? } catch { std.sys.IoError { .. } => Native.session_interrupt() }
+    }
+}

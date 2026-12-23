@@ -1,0 +1,54 @@
+namespace blood_ibex.json
+
+fn round(text: str) -> str {
+    try { encode(parse(std.bytes.of_str(text))?) } catch { Invalid { message } => "! $message" }
+}
+
+test "values keep serde's format" {
+    let cases: Vec<(str, str)> = [
+        (" [1, -2, 0, 18446744073709551615, -9223372036854775808] ", "[1,-2,0,18446744073709551615,-9223372036854775808]"),
+        ("[1.0, 1e2, -0, 1e15, 1e16, 1.5e-7, 0.00001, -0.000012, 0.000001]", "[1.0,100.0,-0.0,1000000000000000.0,1e+16,1.5e-7,0.00001,-0.000012,1e-6]"),
+        ("[18446744073709551616, -9223372036854775809]", "[1.8446744073709552e+19,-9.223372036854776e+18]"),
+        (r#"{"b":1,"a":{"z":null,"y":true},"b":2}"#, r#"{"a":{"y":true,"z":null},"b":2}"#),
+        (r#""\u00e9\ud83d\ude00\/\b\f\n\r\t\u0001\u007f\"\\""#, "\"é😀/\\b\\f\\n\\r\\t\\u0001\u{7f}\\\"\\\\\""),
+        ("[]", "[]"),
+        ("{}", "{}"),
+    ]
+    for (text, want) in cases { assert round(text) == want }
+}
+
+test "errors keep serde's words" {
+    let cases: Vec<(str, str)> = [
+        ("", "EOF while parsing a value"),
+        ("nope", "expected ident"),
+        ("tru", "EOF while parsing a value"),
+        ("?", "expected value"),
+        ("[1", "EOF while parsing a list"),
+        ("[1,", "EOF while parsing a value"),
+        ("[1,]", "trailing comma"),
+        ("[1 2]", "expected `,` or `]`"),
+        ("{", "EOF while parsing an object"),
+        ("{1:2}", "key must be a string"),
+        (r#"{"a" 1}"#, "expected `:`"),
+        (r#"{"a":1 "b":2}"#, "expected `,` or `}`"),
+        (r#"{"a":1,}"#, "trailing comma"),
+        (r#"{"a":1,"#, "EOF while parsing a value"),
+        ("1 2", "trailing characters"),
+        ("01", "invalid number"),
+        ("1.", "EOF while parsing a value"),
+        ("1.x", "invalid number"),
+        ("-", "EOF while parsing a value"),
+        ("1e400", "number out of range"),
+        ("\"a", "EOF while parsing a string"),
+        ("\"\n\"", "control character (\\u0000-\\u001F) found while parsing a string"),
+        (r#""\x""#, "invalid escape"),
+        (r#""\ud800""#, "unexpected end of hex escape"),
+        (r#""\ude00""#, "lone leading surrogate in hex escape"),
+    ]
+    for (text, want) in cases { assert round(text) == "! $want" }
+}
+
+test "nesting stops where serde stops" {
+    assert !round("${"[".repeat(127)}${"]".repeat(127)}").starts_with("!")
+    assert round("${"[".repeat(128)}${"]".repeat(128)}") == "! recursion limit exceeded"
+}

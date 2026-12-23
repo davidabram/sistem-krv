@@ -5,7 +5,38 @@ pub shareable extern service Native {
     fn sandbox_harden() -> i32 = "sistem_sandbox_harden"
     fn sandbox_lock() -> i32 = "sistem_sandbox_lock"
     fn sandbox_selftest(mut out: [u8]) -> i64 = "sistem_sandbox_selftest"
+    fn session_open(tools: [u8], limits: SessionLimits) -> i32 = "sistem_session_open"
+    fn session_run(code: [u8], filename: [u8], fuel: u64, timeout_ms: u64) -> i32 = "sistem_session_run"
+    fn session_reply(call_id: u64, generation: u64, ok: i32, body: [u8]) -> i32 = "sistem_session_reply"
+    fn session_interrupt() = "sistem_session_interrupt"
+    fn event_wait(mut event: Event) = "sistem_event_wait"
+    fn event_take(mut tool: [u8], mut body: [u8]) = "sistem_event_take"
 }
+
+@repr(C)
+@derive(Copy)
+pub struct SessionLimits {
+    heap_bytes: u64
+    fuel: u64
+    timeout_ms: u64
+    result_bytes: u64
+    calls: u64
+    now_ms: i64
+    seed: u64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Event {
+    kind: u64 = 0
+    call_id: u64 = 0
+    generation: u64 = 0
+    tool_len: u64 = 0
+    body_len: u64 = 0
+}
+
+const EVENT_CALL: u64 = 1
+const EVENT_CANCEL: u64 = 2
 
 @derive(Eq)
 pub struct NativeError { pub message: str }
@@ -18,6 +49,10 @@ pub fn last_error() -> NativeError needs { Native } {
     let room = [0u8; 8192]
     let len = std.num.min(Native.last_error(mut room[..]), room.len())
     NativeError { message: std.sys.decode_utf8_lossy(room[0..len].to_vec()) }
+}
+
+fn check(status: i32) needs { Native } fails { NativeError } {
+    if status != 0 { fail last_error() }
 }
 
 pub fn sandbox_selftest() -> str needs { Native } fails { NativeError } {
