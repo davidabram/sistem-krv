@@ -26,13 +26,6 @@ def normalize(text, port=None):
     return text.replace(str(port), "PORT") if port else text
 
 
-def children(pid):
-    try:
-        return [int(x) for x in pathlib.Path(f"/proc/{pid}/task/{pid}/children").read_text().split()]
-    except OSError:
-        return []
-
-
 def descendants(pid):
     found = []
     for path in pathlib.Path("/proc").glob("[0-9]*/stat"):
@@ -62,6 +55,7 @@ class Session:
             env={**base, **(env or {})},
         )
         self.lines = []
+        self.ended = False
         self.arrived = threading.Condition()
         self.reader = threading.Thread(target=self.read, daemon=True)
         self.reader.start()
@@ -71,6 +65,9 @@ class Session:
             with self.arrived:
                 self.lines.append(line.decode("utf-8", "surrogateescape").rstrip("\n"))
                 self.arrived.notify_all()
+        with self.arrived:
+            self.ended = True
+            self.arrived.notify_all()
 
     def send(self, message):
         text = message if isinstance(message, str) else json.dumps(message, ensure_ascii=False)
@@ -82,7 +79,7 @@ class Session:
 
     def wait_lines(self, count, seconds=15):
         with self.arrived:
-            self.arrived.wait_for(lambda: len(self.lines) >= count, seconds)
+            self.arrived.wait_for(lambda: self.ended or len(self.lines) >= count, seconds)
 
     def start(self):
         for message in cases.READY:
