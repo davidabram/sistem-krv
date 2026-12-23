@@ -1,5 +1,7 @@
 # sistem krv
 
+![Sistem Krv — Istrian Dance of Death fresco](assets/hero.png)
+
 A code-mode MCP server written in [Blood](https://github.com/anomalyco/blood). An agent submits JavaScript or TypeScript through one tool, `execute`. The server runs it in a fresh, OS-sandboxed [Ibex](https://github.com/expo/ibex) worker process, where `tools.system1.decide()` queries OpenRouter's [Decisions API](https://openrouter.ai/docs/guides/features/decisions). The execution returns a JSON result.
 
 It is a port of [sistem-jedan's `ibex` branch](https://github.com/davidabram/sistem-jedan/pull/7). The same scripts and config format work in both, with a few [differences](#differences-from-sistem-jedan).
