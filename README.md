@@ -195,7 +195,7 @@ return settled.map((s) => s.status === "fulfilled" ? s.value.answers.relevant : 
 
 - **Names.** The binary, server name, error prefix and config directory are `sistem-krv`.
 - **Platforms.** Only x86_64 Linux is supported, because it is the only platform the full test suite has run on.
-- **Connections.** Each request opens a new connection. sistem-jedan reuses idle ones, so consecutive decisions there skip a TLS handshake.
+- **Connections.** Both reuse idle connections for up to 90 seconds. sistem-krv closes an expired one when the next request or shutdown comes, not at the moment it expires. It always closes a connection after an oversized response, which sistem-jedan sometimes keeps.
 - **Library error text.** JSON errors omit the `at line N column M` suffix. TOML syntax errors give the same line number in different words. If a client's first message isn't a request, the startup error describes it more briefly.
 - **Array forms.** sistem-jedan also accepts config tables, questions and responses written as arrays of their fields in order, an accident of its parser. sistem-krv rejects them.
 - **Numbers.** A decimal with many digits can differ in its last digit, because serde's default parser isn't exactly rounded.

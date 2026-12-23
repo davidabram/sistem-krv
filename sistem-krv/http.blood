@@ -89,17 +89,48 @@ fn find_addresses(lookups: std.sync.Channel<Lookup>, target: Target, cancel: std
     }
 }
 
-fn post(endpoint: Endpoint, body: str, lookups: std.sync.Channel<Lookup>, cancel: std.tasks.CancelToken) -> std.bytes.Bytes
+fn post(
+    endpoint: Endpoint,
+    body: str,
+    lookups: std.sync.Channel<Lookup>,
+    idle: std.sync.Channel<Idle>,
+    cancel: std.tasks.CancelToken,
+) -> std.bytes.Bytes
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
     fails { RequestFailure } {
-    if endpoint.proxy is .Some(proxy) && !proxy.supported { fail RequestFailure.Sending }
-    let near = nearest(endpoint)
-    let wire = try { connect(find_addresses(lookups, near, cancel)?, cancel)? } catch { Broken {} => fail RequestFailure.Sending }
-    defer disconnect(move wire)
-    let input = std.bytes.Bytes.new()
-    let head = try {
+    if take_idle(idle, cancel) is .Some(found) {
+        let wire = move found
+        let outcome = try { exchange(mut wire, endpoint, body)? }
+        let unsent = outcome is .Err(.Sending) && !wire.wrote
+        keep(idle, move wire)
+        if !unsent { return outcome? }
+    }
+    let wire = open(endpoint, lookups, cancel) catch { Broken {} => fail RequestFailure.Sending }
+    let outcome = try { exchange(mut wire, endpoint, body)? }
+    keep(idle, move wire)
+    outcome?
+}
+
+fn open(endpoint: Endpoint, lookups: std.sync.Channel<Lookup>, cancel: std.tasks.CancelToken) -> Wire
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Broken } {
+    if endpoint.proxy is .Some(proxy) && !proxy.supported { fail Broken {} }
+    let wire = connect(find_addresses(lookups, nearest(endpoint), cancel)?, cancel)?
+    let ready = try {
         if endpoint.proxy is .Some(proxy) { tunnel(mut wire, endpoint, proxy)? }
         secure(mut wire, endpoint.target.name)?
+        true
+    } catch { Broken {} => false }
+    if ready { return move wire }
+    disconnect(move wire)
+    fail Broken {}
+}
+
+fn exchange(mut wire: Wire, endpoint: Endpoint, body: str) -> std.bytes.Bytes
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { RequestFailure } {
+    let input = std.bytes.Bytes.new()
+    let head = try {
         let request = std.bytes.Bytes.new()
         request.push_str("POST ${endpoint.path} HTTP/1.1\r\nauthorization: ${endpoint.authorization}\r\n")
         request.push_str("content-type: application/json\r\naccept: */*\r\nhost: ${endpoint.host}\r\n")
@@ -108,8 +139,41 @@ fn post(endpoint: Endpoint, body: str, lookups: std.sync.Channel<Lookup>, cancel
         send(mut wire, wire.layers.len(), request)?
         read_head(mut wire, mut input)?
     } catch { Broken {} => fail RequestFailure.Sending }
-    if head.status < 200 || head.status > 299 { fail RequestFailure.Status { code: head.status } }
-    read_body(mut wire, head.framing, mut input)?
+    let lasting = head.minor == 1 && !(head.framing is .UntilClose) && !asks_to_close(head.headers)
+    if head.status < 200 || head.status > 299 {
+        wire.reusable = lasting && (has_whole_body(mut wire, head.framing, mut input) ?? false)
+        fail RequestFailure.Status { code: head.status }
+    }
+    let reply = read_body(mut wire, head.framing, mut input)?
+    wire.reusable = lasting && input.len() == 0
+    reply
+}
+
+fn has_whole_body(mut wire: Wire, framing: http.BodyFraming, mut input: std.bytes.Bytes) -> bool
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { Broken } {
+    input.push_bytes(arrived(mut wire)?)
+    match framing {
+        .Empty => input.len() == 0
+        .Sized { len } => input.len() == len
+        .Chunked => {
+            let decoder = http.ChunkedDecoder.new()
+            let body = std.bytes.Bytes.new()
+            let used = decoder.feed_bounded(input, mut body, MAX_RESPONSE_BYTES) catch { _ => fail Broken {} }
+            decoder.is_done() && used == input.len()
+        }
+        .UntilClose => false
+    }
+}
+
+fn asks_to_close(headers: str) -> bool {
+    for line in headers.split("\r\n") {
+        let lower = std.text.ascii_lower_str(line)
+        if !lower.starts_with("connection:") { continue }
+        let options = lower["connection:".len()..lower.len()].clone()
+        for option in options.split(",") { if option.trim() == "close" { return true } }
+    }
+    false
 }
 
 fn tunnel(mut wire: Wire, endpoint: Endpoint, proxy: Proxy) needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {

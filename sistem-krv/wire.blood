@@ -3,6 +3,7 @@ namespace sistem_krv
 const SLICE_NS: u64 = 20000000
 const FIRST_ATTEMPT_NS: u64 = 300000000
 const READ_BYTES: u64 = 16384
+const MAX_IDLE_NS: u64 = 90000000000
 
 shareable extern service NativeTls {
     fn prepare() -> i32 = "sistem_tls_prepare"
@@ -24,9 +25,15 @@ linear struct Wire {
     poll: std.sys.Poller
     layers: Vec<u64>
     cancel: std.tasks.CancelToken
+    wrote: bool = false
+    reusable: bool = false
 }
 
-fn broken(error: std.sys.IoError) -> Broken { Broken {} }
+linear struct Idle {
+    fd: std.os.Fd
+    layers: Vec<u64>
+    since: u64
+}
 
 fn connect(addresses: Vec<std.sys.SocketAddr>, cancel: std.tasks.CancelToken) -> Wire
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
@@ -115,7 +122,10 @@ fn send(mut wire: Wire, level: u64, data: std.bytes.Bytes)
     }
     let sent: u64 = 0
     while sent < data.len() {
-        try { sent += std.sys.Net.send_from(wire.fd, data, sent)? } catch {
+        try {
+            sent += std.sys.Net.send_from(wire.fd, data, sent)?
+            wire.wrote = true
+        } catch {
             std.sys.IoError { kind, .. } => {
                 if !(kind is .WouldBlock) { fail Broken {} }
                 pause(mut wire, .Writable)?
@@ -184,4 +194,80 @@ fn secure(mut wire: Wire, name: str) needs { NativeTls, std.sys.Net, std.sys.Pol
     let level = wire.layers.len()
     flush(mut wire, level)?
     while NativeTls.handshaking(layer) != 0 { advance(mut wire, level)? }
+}
+
+fn keep(idle: std.sync.Channel<Idle>, move wire: Wire) needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !wire.reusable { return disconnect(move wire) }
+    let Wire { fd, poll, layers, .. } = move wire
+    close_poll(mut poll)
+    match idle.try_send(move Idle { fd, layers, since: std.sys.Clock.now() }) {
+        .Ok(()) => ()
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_idle(move item)
+    }
+}
+
+fn drop_idle(move idle: Idle) needs { NativeTls, std.sys.Net } {
+    let Idle { fd, layers, .. } = move idle
+    for layer in layers { NativeTls.close(layer) }
+    let _ = try std.sys.Net.close(move fd)
+}
+
+fn take_idle(idle: std.sync.Channel<Idle>, cancel: std.tasks.CancelToken) -> Option<Wire>
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    while idle.try_recv() is .Ok(found) {
+        let poll = std.sys.Poll.open() catch {
+            std.sys.IoError { .. } => {
+                drop_idle(move found)
+                return .None
+            }
+        }
+        let Idle { fd, layers, since } = move found
+        let wire = Wire { fd, poll, layers, cancel }
+        if std.sys.Clock.now() - since < MAX_IDLE_NS && (resume(mut wire) ?? false) {
+            wire.wrote = false
+            return .Some(move wire)
+        }
+        disconnect(move wire)
+    }
+    .None
+}
+
+fn resume(mut wire: Wire) -> bool needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    try {
+        std.sys.Poll.register_fd(mut wire.poll, wire.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+    } catch { std.sys.IoError { .. } => fail Broken {} }
+    arrived(mut wire)?.len() == 0
+}
+
+fn arrived(mut wire: Wire) -> std.bytes.Bytes needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    let all = std.bytes.Bytes.new()
+    let data = std.bytes.Bytes.new()
+    loop {
+        for i in 0..wire.layers.len() {
+            let layer = wire.layers[i]
+            if NativeTls.feed(layer, data) != 0 || NativeTls.closed(layer) != 0 { fail Broken {} }
+            flush(mut wire, i + 1)?
+            data = plaintext(layer)
+        }
+        all.push_bytes(data)
+        data.clear()
+        let len = std.sys.Net.recv_upto(wire.fd, mut data, READ_BYTES) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { return all }
+                fail Broken {}
+            }
+        }
+        if len == 0 { fail Broken {} }
+        if all.len() > MAX_RESPONSE_BYTES { fail Broken {} }
+    }
+}
+
+fn plaintext(layer: u64) -> std.bytes.Bytes needs { NativeTls } {
+    let data = std.bytes.Bytes.new()
+    loop {
+        let room = [0u8; 16384]
+        let len = NativeTls.read(layer, mut room[..])
+        if len == 0 { return data }
+        data.push_bytes(room[0..len])
+    }
 }

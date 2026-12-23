@@ -200,6 +200,26 @@ def reaches(certificate="valid", tls=None, host="localhost", env=None, proxied=F
     return run
 
 
+def reuses(*states, env=None, tls=None):
+    def run(binary, home, certificates):
+        with mock.Mock(certificates, tls=tls) as server, mock.Proxy() as proxy:
+            extra = {k: v.replace("{proxy}", str(proxy.port)) for k, v in (env or {}).items()}
+            session = Session(binary, server.port, home, env=extra).start()
+            answers = []
+            for number, state in enumerate(states, 1):
+                answers.append(normalize(session.run(cases.decide(state), number), server.port))
+                time.sleep(0.15)
+            return {
+                "answers": answers,
+                "requests": len(server.requests),
+                "connections": server.connections,
+                "tunnels": len(proxy.seen),
+                **session.finish(),
+            }
+
+    return run
+
+
 def refused(binary, home, certificates):
     session = Session(binary, 1, home).start()
     answer = session.run(cases.decide())
@@ -386,6 +406,17 @@ SUITES = {
         "no proxy network": reaches(host="127.0.0.1", env={**BAD_PROXY, "NO_PROXY": "127.0.0.0/8"}),
         "empty proxy": reaches(env={"HTTPS_PROXY": ""}),
         "eight at once": limited_requests,
+        "connection reused": reuses("a", "b", "c", "d"),
+        "connection reused, tls 1.2": reuses("a", "b", "c", tls=ssl.TLSVersion.TLSv1_2),
+        "connection reused, chunked": reuses({"chunked": True}, "b", {"chunked": True}, "d"),
+        "connection reused, large": reuses({"pad": 200000}, "b", {"pad": 200000}, "d"),
+        "connection reused, proxy": reuses("a", "b", "c", env=PROXY),
+        "connection closed when idle": reuses("a", {"hangup": True}, "c", "d"),
+        "connection close asked": reuses({"headers": {"connection": "close"}}, "b", "c"),
+        "connection with extra bytes": reuses({"trail": 5}, "b", "c"),
+        "connection cut": reuses("a", {"missing": 5}, "c", "d"),
+        "connection after bad answer": reuses({"raw": "nope"}, "b", "c"),
+        "connection after too much": reuses({"pad": 20000000}, "b", "c"),
     },
     "lifecycle": {
         "worker crash": crash,

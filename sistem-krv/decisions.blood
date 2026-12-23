@@ -11,7 +11,7 @@ struct Client {
     requests: std.sync.Semaphore
 }
 
-layer Decide(move client: Client, lookups: std.sync.Channel<Lookup>): blood_ibex.Tools
+layer Decide(move client: Client, lookups: std.sync.Channel<Lookup>, idle: std.sync.Channel<Idle>): blood_ibex.Tools
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     fn call(arguments: std.json.Value, cancel: std.tasks.CancelToken) -> std.Result<str, str> {
         if blood_ibex.json.encode(arguments).len() > MAX_INPUT_BYTES {
@@ -23,16 +23,22 @@ layer Decide(move client: Client, lookups: std.sync.Channel<Lookup>): blood_ibex
         while !client.requests.acquire_timeout(1, std.time.Duration { ns: SLICE_NS.to_i64() }) {
             if cancel.is_cancelled() { return .Err("cancelled") }
         }
-        let outcome = decide(client.endpoint, questions, lookups, cancel)
+        let outcome = decide(client.endpoint, questions, lookups, idle, cancel)
         client.requests.release(1)
         outcome
     }
 }
 
-fn decide(endpoint: Endpoint, questions: Questions, lookups: std.sync.Channel<Lookup>, cancel: std.tasks.CancelToken) -> std.Result<str, str>
+fn decide(
+    endpoint: Endpoint,
+    questions: Questions,
+    lookups: std.sync.Channel<Lookup>,
+    idle: std.sync.Channel<Idle>,
+    cancel: std.tasks.CancelToken,
+) -> std.Result<str, str>
     needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
     try {
-        let body = post(endpoint, questions.body, lookups, cancel)?
+        let body = post(endpoint, questions.body, lookups, idle, cancel)?
         .Ok(read_response(body, questions.asked)?)
     } catch {
         Mismatch { message } => .Err("system1.decide: invalid response: $message")

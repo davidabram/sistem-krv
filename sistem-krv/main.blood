@@ -36,10 +36,12 @@ fn start() -> u8
         let app = App { timeout_ms, executions: std.sync.Semaphore.new(MAX_EXECUTIONS) }
         let lookups: std.sync.Channel<Lookup> = std.sync.Channel.new(0)
         defer std.sync.Channel.close_drain(move lookups) { move lookup => drop_lookup(move lookup) }
+        let idle: std.sync.Channel<Idle> = std.sync.Channel.new(MAX_REQUESTS)
+        defer std.sync.Channel.close_drain(move idle) { move wire => drop_idle(move wire) }
         scope {
             let resolver = fork { answer_lookups(lookups, name) }
             let outcome = try {
-                provide { Decide(move client, lookups) } {
+                provide { Decide(move client, lookups, idle) } {
                     provide { Execute(move app) } { blood_mcp.serve(server)? }
                 }
             }

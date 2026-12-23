@@ -53,6 +53,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
+    def setup(self):
+        super().setup()
+        with self.server.mock.lock:
+            self.server.mock.connections += 1
+
     def do_POST(self):
         mock = self.server.mock
         raw = self.rfile.read(int(self.headers["content-length"]))
@@ -99,8 +104,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_header("content-length", str(len(out) + plan.get("missing", 0)))
             self.end_headers()
-            self.wfile.write(out)
-            if plan.get("missing"):
+            self.wfile.write(out + b"x" * plan.get("trail", 0))
+            if plan.get("missing") or plan.get("hangup"):
                 self.close_connection = True
         except OSError:
             self.close_connection = True
@@ -118,7 +123,7 @@ class Mock:
     def __init__(self, certificates, certificate="valid", tls=None):
         self.requests = []
         self.lock = threading.Lock()
-        self.active = self.peak = 0
+        self.active = self.peak = self.connections = 0
         self.server = Server(("127.0.0.1", 0), Handler)
         self.server.mock = self
         self.port = self.server.server_port
