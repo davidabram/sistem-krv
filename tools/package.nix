@@ -11,6 +11,7 @@
   blood,
   bloodSource,
   rustToolchain,
+  reference,
 }:
 let
   root = ../.;
@@ -97,6 +98,18 @@ let
     exec sh tools/stage.sh ${bloodSource} "''${1:-$(nix build --no-link --print-out-paths .#native)/lib}"
   '';
 
+  diff = writeShellScriptBin "diff" ''
+    export PATH=${
+      lib.makeBinPath [
+        python3
+        openssl
+      ]
+    }:$PATH
+    export REFERENCE=''${REFERENCE:-${reference}/bin/sistem-jedan}
+    export CANDIDATE=''${CANDIDATE:-${app}/bin/sistem-krv}
+    exec python3 -B ${../tests}/diff.py "$@"
+  '';
+
   shell = mkShell {
     packages = [
       blood
@@ -113,5 +126,6 @@ in
     app
     selftest
     shell
+    diff
     ;
 }

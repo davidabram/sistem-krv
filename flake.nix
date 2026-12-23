@@ -38,6 +38,7 @@
           blood = blood.packages.${pkgs.stdenv.hostPlatform.system}.blood;
           bloodSource = blood;
           rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./native/rust-toolchain.toml;
+          reference = sistem-jedan.packages.${pkgs.stdenv.hostPlatform.system}.default;
         };
     in
     {
@@ -49,6 +50,13 @@
 
       checks = forAllSystems (pkgs: {
         inherit (parts pkgs) app selftest;
+      });
+
+      apps = forAllSystems (pkgs: {
+        diff = {
+          type = "app";
+          program = pkgs.lib.getExe (parts pkgs).diff;
+        };
       });
 
       devShells = forAllSystems (pkgs: {
