@@ -1,0 +1,76 @@
+namespace blood_ibex
+
+const READY: str = r#"read -r a; echo '{"type":"initToolsResult","id":"init","ok":true,"toolCount":1}'; read -r b; "#
+
+layer Echo: Tools needs { std.tasks.Tasks } {
+    fn call(arguments: std.json.Value, cancel: std.tasks.CancelToken) -> std.Result<str, str> {
+        if json.flag(arguments, "wait") ?? false {
+            cancel.wait()
+            return .Err("cancelled")
+        }
+        if json.flag(arguments, "bad") ?? false { return .Err("bad") }
+        .Ok(json.encode(arguments))
+    }
+}
+
+fn against(body: str, timeout_ms: u64) -> str needs { Tools, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let source = std.tasks.CancelSource.new()
+    defer std.tasks.CancelSource.close(move source)
+    let shell = std.sys.Command { args: ["-c", "$READY$body"], ..std.sys.command("/bin/sh") }
+    let tool = Tool { name: "t", description: "", input_schema: "{}" }
+    let limits = Limits { heap_bytes: 1, fuel: 1, result_bytes: 16, calls: 2, timeout_ms: 1 }
+    let script = Script { code: "c", filename: "f", timeout_ms }
+    try { json.encode(execute(shell, tool, limits, script, source.token())?) } catch {
+        Failure.Cancelled => "cancelled"
+        Failure.Failed { message } => message
+    }
+}
+
+fn call(id: u64, arguments: str) -> str {
+    "echo '{\"type\":\"toolCall\",\"runId\":\"execute\",\"callId\":$id,\"runGeneration\":7,\"tool\":\"t\",\"args\":$arguments}'; "
+}
+
+fn result(fields: str) -> str { "echo '{\"type\":\"runResult\",\"runId\":\"execute\",$fields}'; " }
+
+test "a hostile or broken worker is contained" {
+    let huge = "printf '%08388609d' 0; "
+    let cases: Vec<(str, str)> = [
+        (result(r#""ok":true,"result":{"b":1,"a":null}"#), r#"{"a":null,"b":1}"#),
+        (result(r#""ok":true,"result":null"#), "null"),
+        (result(r#""ok":true,"resultSummary":"undefined""#), "no value returned; use `return`"),
+        (result(r#""ok":true,"resultSummary":"f""#), "result is not JSON-serializable: f"),
+        (result(r#""ok":true,"result":"0123456789abcdef""#), "serialized result exceeds 16 bytes"),
+        (result(r#""ok":false"#), "worker protocol violation: failed run without an error"),
+        (result(r#""ok":false,"error":{"kind":"x","message":"boom"}"#), "boom"),
+        (result(r#""ok":false,"error":{"kind":"deadline_exceeded","message":"m"}"#), "execution exceeded the 5000ms deadline"),
+        ("echo nope; ", "worker protocol violation: expected ident"),
+        (r#"echo '{"type":"zz"}'; "#, r#"worker protocol violation: unknown message type "zz""#),
+        (r#"echo '{"type":"toolCall"}'; "#, "worker protocol violation: malformed toolCall message"),
+        (r#"echo '{"type":"runResult","runId":"x","ok":true}'; "#, r#"worker protocol violation: unknown run ID "x""#),
+        (r#"echo '{"type":"error","code":"c","message":"m"}'; "#, "worker protocol violation: c: m"),
+        (r#"echo '{"type":"toolCall","runId":"execute","callId":1,"runGeneration":7,"tool":"fs","args":{}}'; "#, r#"worker protocol violation: call to unknown tool "fs""#),
+        ("${call(1, "{}")}${call(1, "{}")}", "worker protocol violation: duplicate call ID 1"),
+        ("${call(1, "{}")}${call(2, "{}")}${call(3, "{}")}", "worker protocol violation: more than 2 calls"),
+        (huge, "worker message exceeds 8388608 bytes"),
+        ("exit 3", "worker exited unexpectedly (exit status: 3)"),
+        ("echo oops >&2; kill -9 $$$$", "worker exited unexpectedly (signal: 9 (SIGKILL)): oops"),
+    ]
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks, Echo } {
+        for (body, want) in cases {
+            let ending = if body.starts_with("exit") || body.contains("kill") { "" } else { "while :; do :; done" }
+            std.r#test.assert_eq(body, against("$body$ending", 5000), want)
+        }
+    }
+}
+
+test "replies reach the worker and late ones are dropped" {
+    provide { std.sys.Clock.Live, std.sys.SystemProcess, std.tasks.PoolTasks, Echo } {
+        let check = r#"read -r r; case "$r" in *'"callId":1,"runGeneration":7,"ok":true,"result":{"x":1}}') ;; *) exit 9;; esac; "#
+        let refusal = r#"read -r r; case "$r" in *'"callId":2,"runGeneration":7,"ok":false,"error":"bad"}') ;; *) exit 9;; esac; "#
+        let cancelled = r#"echo '{"type":"cancelTool","runId":"execute","callId":1}'; "#
+        let done = result(r#""ok":true,"result":1"#)
+        assert against("${call(1, "{\"x\":1}")}$check${call(2, "{\"bad\":true}")}$refusal$done", 5000) == "1"
+        assert against("${call(1, "{\"wait\":true}")}$cancelled$done", 5000) == "1"
+        assert against("${call(1, "{\"wait\":true}")}while :; do :; done", 200) == "execution exceeded the 200ms deadline"
+    }
+}

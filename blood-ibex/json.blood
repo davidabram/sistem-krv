@@ -213,6 +213,28 @@ pub fn float_text(value: f64) -> str {
     if text.contains("e-") { text } else { text.replace("e", "e+") }
 }
 
+pub fn member(value: std.json.Value, name: str) -> Option<view std.json.Value> {
+    if value is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let last = keys.len() - 1 - i
+            if keys[last] == name { return .Some(values[last]) }
+        }
+    }
+    .None
+}
+
+pub fn text(value: std.json.Value, name: str) -> Option<str> {
+    if member(value, name)? is .Str { value } { .Some(value.clone()) } else { .None }
+}
+
+pub fn flag(value: std.json.Value, name: str) -> Option<bool> {
+    if member(value, name)? is .Bool { value } { .Some(value) } else { .None }
+}
+
+pub fn count(value: std.json.Value, name: str) -> Option<u64> {
+    if member(value, name)? is .Number { value } { .Some(std.num.parse_u64(value.text) ?? return .None) } else { .None }
+}
+
 pub fn encode(value: std.json.Value) -> str {
     let out = std.bytes.Bytes.new()
     write(mut out, value)

@@ -1,0 +1,47 @@
+namespace blood_ibex
+
+const MAX_MESSAGE_BYTES: u64 = 8192
+
+pub fn truncated(message: str) -> str {
+    if message.len() <= MAX_MESSAGE_BYTES { return message.clone() }
+    let end = message.floor_char_boundary(MAX_MESSAGE_BYTES)
+    "${message[0..end]}… [truncated]"
+}
+
+pub fn quoted(text: str) -> str {
+    let out = "\""
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar == 34 { out.push("\\\"") }
+        else if scalar == 92 { out.push("\\\\") }
+        else if scalar == 10 { out.push("\\n") }
+        else if scalar == 13 { out.push("\\r") }
+        else if scalar == 9 { out.push("\\t") }
+        else if scalar == 0 { out.push("\\0") }
+        else if scalar != 32 && (std.text.char_width(c) == 0 || std.text.is_whitespace(c)) {
+            out.push("\\u{")
+            out.push_hex_u64(scalar.to_u64(), 1)
+            out.push("}")
+        } else { out.push_scalar(scalar) }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn system_error(kind: std.sys.IoKind) -> str {
+    let code: i32 = match kind {
+        .NotFound => std.os.ENOENT
+        .Denied => std.os.EACCES
+        .Exists => std.os.EEXIST
+        .NotDir => std.os.ENOTDIR
+        .IsDir => std.os.EISDIR
+        .Invalid => std.os.EINVAL
+        .NotEmpty => std.os.ENOTEMPTY
+        .TimedOut => std.os.ETIMEDOUT
+        .BrokenPipe => std.os.EPIPE
+        .WouldBlock => std.os.EAGAIN
+        .Other { code } => code
+        .UnexpectedEof => return kind.message()
+    }
+    "${kind.message()} (os error $code)"
+}
