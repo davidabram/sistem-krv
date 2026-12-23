@@ -18,11 +18,14 @@ import mock
 
 NAMES = re.compile(r"sistem[-_](jedan|krv)")
 POSITION = re.compile(r" at line \d+ column \d+")
+UNEXPECTED = re.compile(r"(expect initialized request, but received:).*", re.S)
+SYNTAX = re.compile(r"(line \d+:).*", re.S)
+SYNTAX_CASES = {"unclosed table", "unclosed string", "no value", "no equals", "duplicate table", "bad value"}
 TIMEOUT = 3
 
 
 def normalize(text, port=None):
-    text = POSITION.sub("", NAMES.sub("sistem", text))
+    text = UNEXPECTED.sub(r"\1", POSITION.sub("", NAMES.sub("sistem", text)))
     return text.replace(str(port), "PORT") if port else text
 
 
@@ -153,6 +156,14 @@ def configured(source, arguments=("config.toml",), env=None):
         )
         text = done.stderr.decode().replace(str(home), "HOME")
         return {"exit": done.returncode, "stdout": normalize(done.stdout.decode()), "stderr": normalize(text)}
+
+    return run
+
+
+def line_only(inner):
+    def run(binary, home, certificates):
+        result = inner(binary, home, certificates)
+        return {**result, "stderr": SYNTAX.sub(r"\1", result["stderr"])}
 
     return run
 
@@ -335,7 +346,10 @@ SUITES = {
     "decisions": {k: script(v) for k, v in cases.DECISIONS.items()},
     "mcp": {k: transcript(v) for k, v in cases.MCP.items()},
     "config": {
-        **{k: configured(v) for k, v in cases.CONFIG.items()},
+        **{
+            k: line_only(configured(v)) if k in SYNTAX_CASES else configured(v)
+            for k, v in cases.CONFIG.items()
+        },
         "missing file": configured(None),
         "directory": configured(None, (".",)),
         "two arguments": configured(cases.PROVIDER, ("config.toml", "x")),

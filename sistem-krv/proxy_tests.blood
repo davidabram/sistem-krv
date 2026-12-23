@@ -1,0 +1,35 @@
+namespace sistem_krv
+
+test "NO_PROXY entries cover names, addresses and networks" {
+    let cases: Vec<(str, str, bool)> = [
+        ("api.example.com", "", false),
+        ("api.example.com", "example.com", true),
+        ("api.example.com", " .Example.com , other", true),
+        ("badexample.com", "example.com", false),
+        ("api.example.com", "*", true),
+        ("10.1.2.3", "10.0.0.0/8", true),
+        ("11.1.2.3", "10.0.0.0/8", false),
+        ("10.1.2.3", "10.1.2.3", true),
+        ("10.1.2.3", "*", false),
+        ("::1", "::/64", true),
+        ("::1", "0.0.0.0/0", false),
+    ]
+    for (host, list, want) in cases { assert is_excluded(host, list) == want }
+}
+
+test "proxy addresses" {
+    let .Some(plain) = read_proxy("user:p%40ss@localhost:3128") else { assert false; return }
+    assert plain.target.name == "localhost"
+    assert plain.target.port == 3128
+    assert !plain.target.secure
+    assert plain.supported
+    assert plain.authorization == "Basic dXNlcjpwQHNz"
+    let .Some(secure) = read_proxy("https://[::1]") else { assert false; return }
+    assert secure.target.name == "::1"
+    assert secure.target.port == 443
+    assert secure.target.secure
+    let .Some(socks) = read_proxy("socks5://localhost:1080") else { assert false; return }
+    assert !socks.supported
+    assert read_proxy("") is .None
+    assert read_proxy("ftp://localhost") is .None
+}

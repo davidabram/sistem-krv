@@ -1,0 +1,194 @@
+namespace sistem_krv
+
+const MAX_TIMEOUT_SECONDS: i64 = 3600
+
+pub struct Provider {
+    pub endpoint: str
+    pub model: str
+    pub api_key: str
+}
+
+pub struct Config {
+    pub provider: Provider
+    pub timeout_ms: u64
+}
+
+@derive(Eq, Show)
+pub struct ConfigError { pub message: str }
+
+fn problem(message: str) -> ConfigError { ConfigError { message: message.clone() } }
+
+fn load() -> Config needs { std.sys.Env, std.sys.Fs } fails { ConfigError } {
+    if std.sys.Env.arg_bytes(1) is .Some(_) {
+        fail problem("usage: sistem-krv [CONFIG_PATH | --sandbox-selftest]")
+    }
+    let path = match std.sys.Env.arg_bytes(0) {
+        .Some(given) => std.path.OsPath.from_bytes(given)
+        .None => default_path()?
+    }
+    let shown = path.to_str_lossy()
+    let source = std.sys.Fs.read_text_os(path) catch {
+        std.sys.IoError { kind, .. } => fail problem("failed to read $shown: ${blood_ibex.system_error(kind)}")
+        std.Malformed { .. } => fail problem("failed to read $shown: stream did not contain valid UTF-8")
+    }
+    let from: u64 = if source.starts_with("\u{feff}") { 3 } else { 0 }
+    parse_config(source[from..source.len()].clone()) catch {
+        ConfigError { message } => fail problem("invalid configuration in $shown: $message")
+    }
+}
+
+fn default_path() -> std.path.OsPath needs { std.sys.Env } fails { ConfigError } {
+    let base = std.path.OsPath.new()
+    if std.sys.Env.var_bytes("XDG_CONFIG_HOME") is .Some(given) { base = std.path.OsPath.from_bytes(given) }
+    if !base.is_absolute() {
+        let .Some(home) = std.sys.Env.var_bytes("HOME") else {
+            fail problem("cannot locate the configuration file; pass its path or set HOME")
+        }
+        base = std.path.OsPath.from_bytes(home).join_str(".config")
+    }
+    base.join_str("sistem-krv/config.toml")
+}
+
+fn parse_config(source: str) -> Config fails { ConfigError } {
+    let document = Document { source: source.clone(), root: toml.parse(source)?, tree: toml.parse_cst_bytes_with(source, .V1_1)? } catch {
+        toml.Error { line, msg, .. } => fail problem("line $line: $msg")
+    }
+    let empty: Vec<str> = []
+    check_table(document, document.root, empty, ["execution", "provider"], "`provider` or `execution`")?
+    let timeout = read_timeout(document)?
+    let provider = read_provider(document)?
+    let endpoint_ok = try {
+        let url = std.url.parse(provider.endpoint)?
+        url.scheme == "https" && url.host != "" && url.username() == "" && url.password() == ""
+    } catch { std.Malformed { .. } => false }
+    if !endpoint_ok { fail problem("provider.endpoint must be an https URL without credentials") }
+    if provider.model.trim() == "" { fail problem("provider.model must not be empty") }
+    let printable = provider.api_key != ""
+    let key: [u8] = provider.api_key
+    for byte in key { if byte < 33 || byte > 126 { printable = false } }
+    if !printable { fail problem("provider.api_key must be non-empty printable ASCII") }
+    if timeout < 1 || timeout > MAX_TIMEOUT_SECONDS {
+        fail problem("execution.timeout_seconds must be between 1 and $MAX_TIMEOUT_SECONDS")
+    }
+    Config { provider, timeout_ms: timeout.to_u64() * 1000 }
+}
+
+struct Document {
+    source: str
+    root: toml.Value
+    tree: toml.CstDoc
+}
+
+fn read_timeout(document: Document) -> i64 fails { ConfigError } {
+    let .Some(table) = document.root.get("execution") else { return 30 }
+    let at: Vec<str> = ["execution"]
+    check_table(document, table, at, ["timeout_seconds"], "`timeout_seconds`")?
+    let .Some(value) = table.get("timeout_seconds") else { return 30 }
+    at.push("timeout_seconds")
+    match value {
+        .Int { v } if v >= 0 => v
+        .Int { v } => fail invalid(document, at, "value: integer `$v`", "u64")
+        _ => fail invalid(document, at, "type: ${describe(value)}", "u64")
+    }
+}
+
+fn read_provider(document: Document) -> Provider fails { ConfigError } {
+    let at: Vec<str> = ["provider"]
+    let .Some(table) = document.root.get("provider") else { fail problem("line 1: missing field `provider`") }
+    check_table(document, table, at, ["api_key", "endpoint", "model"], "one of `endpoint`, `model`, `api_key`")?
+    let fields: Vec<str> = ["api_key", "endpoint", "model"]
+    for name in fields {
+        if table.get(name) is .Some(value) {
+            if !(value is .Str { .. }) {
+                fail invalid(document, ["provider", name.clone()], "type: ${describe(value)}", "a string")
+            }
+        }
+    }
+    Provider {
+        endpoint: setting(document, table, "endpoint")?,
+        model: setting(document, table, "model")?,
+        api_key: setting(document, table, "api_key")?,
+    }
+}
+
+fn setting(document: Document, table: toml.Value, name: str) -> str fails { ConfigError } {
+    let .Some(value) = table.get_str(name) else {
+        fail problem("line ${line_of(document, ["provider"])}: missing field `$name`")
+    }
+    value
+}
+
+fn check_table(document: Document, table: toml.Value, at: Vec<str>, known: [str], expected: str) fails { ConfigError } {
+    let .Table { entries } = table else {
+        let owner = if at[0] == "provider" { "struct Provider" } else { "struct Execution" }
+        fail invalid(document, at, "type: ${describe(table)}", owner)
+    }
+    let unknown: Option<str> = .None
+    for i in 0..entries.len() {
+        let key = entries[i].key
+        let found = false
+        for name in known { if name == key { found = true } }
+        if !found && (unknown is .None || (unknown ?? "") > key) { unknown = .Some(key.clone()) }
+    }
+    let .Some(key) = unknown else { return }
+    let place = at.clone()
+    place.push(key.clone())
+    fail problem("line ${line_of(document, place)}: unknown field `$key`, expected $expected")
+}
+
+fn invalid(document: Document, at: Vec<str>, found: str, expected: str) -> ConfigError {
+    problem("line ${line_of(document, at)}: invalid $found, expected $expected")
+}
+
+fn describe(value: toml.Value) -> str {
+    match value {
+        .Str { v } => "string ${blood_ibex.quoted(v)}"
+        .Int { v } => "integer `$v`"
+        .Float { v } => "floating point `${blood_ibex.json.plain_float(v)}`"
+        .Bool { v } => "boolean `$v`"
+        .Array { .. } => "sequence"
+        .DateTime { .. } | .Table { .. } => "map"
+    }
+}
+
+fn line_of(document: Document, path: Vec<str>) -> u64 {
+    let sections = document.tree.sections
+    for i in 0..sections.len() {
+        let prefix: Vec<str> = []
+        if key_at(sections[i].header_keys, mut prefix, path) is .Some(start) { return line_at(document.source, start) }
+        let items = sections[i].items
+        for k in 0..items.len() {
+            if items[k] is .Entry { entry } {
+                let place = prefix.clone()
+                if key_at(entry.keys, mut place, path) is .Some(start) { return line_at(document.source, start) }
+                if inline_at(entry.value, place, path) is .Some(start) { return line_at(document.source, start) }
+            }
+        }
+    }
+    1
+}
+
+fn inline_at(value: toml.CstValue, prefix: Vec<str>, path: Vec<str>) -> Option<u64> {
+    let .InlineTable { table } = value else { return .None }
+    for i in 0..table.entries.len() {
+        let place = prefix.clone()
+        if key_at(table.entries[i].keys, mut place, path) is .Some(start) { return .Some(start) }
+        if inline_at(table.entries[i].value, place, path) is .Some(start) { return .Some(start) }
+    }
+    .None
+}
+
+fn key_at(keys: Vec<toml.KeySegment>, mut prefix: Vec<str>, path: Vec<str>) -> Option<u64> {
+    for i in 0..keys.len() {
+        prefix.push(keys[i].name.clone())
+        if prefix == path { return .Some(keys[i].span.start) }
+    }
+    .None
+}
+
+fn line_at(source: str, end: u64) -> u64 {
+    let line: u64 = 1
+    let bytes: [u8] = source
+    for i in 0..end { if bytes[i] == '\n' { line += 1 } }
+    line
+}

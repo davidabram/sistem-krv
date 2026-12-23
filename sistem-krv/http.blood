@@ -1,0 +1,184 @@
+namespace sistem_krv
+
+const MAX_RESPONSE_BYTES: u64 = 1048576
+
+enum RequestFailure {
+    Sending,
+    Decoding,
+    Status { code: u16 },
+    TooLarge,
+}
+
+struct Endpoint {
+    url: str
+    path: str
+    host: str
+    target: Target
+    proxy: Option<Proxy>
+    authorization: str
+}
+
+linear struct Lookup { reply: std.sync.Sink<Vec<str>> }
+
+fn drop_lookup(move lookup: Lookup) {
+    let Lookup { reply } = move lookup
+    std.sync.Sink.release(move reply)
+}
+
+fn endpoint_of(provider: Provider) -> Endpoint needs { std.sys.Env } fails { std.Malformed } {
+    let url = std.url.parse(provider.endpoint)?
+    let target = target_of(url)
+    let query = match url.query {
+        .Some(text) => "?$text"
+        .None => ""
+    }
+    let port = match url.port {
+        .Some(number) => ":$number"
+        .None => ""
+    }
+    let proxy = find_proxy(target)
+    Endpoint {
+        url: url.href(),
+        path: "${url.path}$query",
+        host: "${url.host}$port",
+        target,
+        proxy,
+        authorization: "Bearer ${provider.api_key}",
+    }
+}
+
+fn nearest(endpoint: Endpoint) -> Target {
+    match endpoint.proxy {
+        .Some(proxy) => proxy.target.clone()
+        .None => endpoint.target.clone()
+    }
+}
+
+fn answer_lookups(lookups: std.sync.Channel<Lookup>, name: str) needs { std.sys.Dns } {
+    loop {
+        let first = lookups.recv() catch { std.sync.ChannelClosed {} => return }
+        let waiting: Vec<Lookup> = std.Vec.new_linear()
+        waiting.push_linear(move first)
+        let found = std.sys.Dns.resolve(name) ?? []
+        while lookups.try_recv() is .Ok(next) { waiting.push_linear(move next) }
+        waiting.drain_with() { move lookup =>
+            let Lookup { reply } = move lookup
+            let _ = reply.try_send(found.clone())
+            std.sync.Sink.release(move reply)
+        }
+    }
+}
+
+fn find_addresses(lookups: std.sync.Channel<Lookup>, target: Target, cancel: std.tasks.CancelToken) -> Vec<std.sys.SocketAddr>
+    needs { std.tasks.Tasks }
+    fails { Broken } {
+    try { return [std.sys.SocketAddr.parse_ip(target.name, target.port)?] } catch { std.Malformed { .. } => () }
+    let answers: std.sync.Channel<Vec<str>> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move answers)
+    match lookups.try_send(move Lookup { reply: answers.sink() }) {
+        .Ok(()) => ()
+        .Err(.Full { item }) | .Err(.Closed { item }) => drop_lookup(move item)
+    }
+    loop {
+        if cancel.is_cancelled() { fail Broken {} }
+        match answers.recv_timeout(SLICE_NS) {
+            .Ok(names) => return std.sys.SocketAddr.from_dns(names, target.port) ?? []
+            .Err(.Closed) => fail Broken {}
+            .Err(.Timeout) => ()
+        }
+    }
+}
+
+fn post(endpoint: Endpoint, body: str, lookups: std.sync.Channel<Lookup>, cancel: std.tasks.CancelToken) -> std.bytes.Bytes
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { RequestFailure } {
+    if endpoint.proxy is .Some(proxy) && !proxy.supported { fail RequestFailure.Sending }
+    let near = nearest(endpoint)
+    let wire = try { connect(find_addresses(lookups, near, cancel)?, cancel)? } catch { Broken {} => fail RequestFailure.Sending }
+    defer disconnect(move wire)
+    let input = std.bytes.Bytes.new()
+    let head = try {
+        if endpoint.proxy is .Some(proxy) { tunnel(mut wire, endpoint, proxy)? }
+        secure(mut wire, endpoint.target.name)?
+        let request = std.bytes.Bytes.new()
+        request.push_str("POST ${endpoint.path} HTTP/1.1\r\nauthorization: ${endpoint.authorization}\r\n")
+        request.push_str("content-type: application/json\r\naccept: */*\r\nhost: ${endpoint.host}\r\n")
+        request.push_str("content-length: ${body.len()}\r\n\r\n")
+        request.push_str(body)
+        send(mut wire, wire.layers.len(), request)?
+        read_head(mut wire, mut input)?
+    } catch { Broken {} => fail RequestFailure.Sending }
+    if head.status < 200 || head.status > 299 { fail RequestFailure.Status { code: head.status } }
+    read_body(mut wire, head.framing, mut input)?
+}
+
+fn tunnel(mut wire: Wire, endpoint: Endpoint, proxy: Proxy) needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    if proxy.target.secure { secure(mut wire, proxy.target.name)? }
+    let name = if endpoint.target.name.contains(":") { "[${endpoint.target.name}]" } else { endpoint.target.name.clone() }
+    let place = "$name:${endpoint.target.port}"
+    let request = std.bytes.Bytes.new()
+    request.push_str("CONNECT $place HTTP/1.1\r\nHost: $place\r\n")
+    if proxy.authorization != "" { request.push_str("Proxy-Authorization: ${proxy.authorization}\r\n") }
+    request.push_str("\r\n")
+    send(mut wire, wire.layers.len(), request)?
+    let input = std.bytes.Bytes.new()
+    if read_head(mut wire, mut input)?.status != 200 { fail Broken {} }
+}
+
+fn read_head(mut wire: Wire, mut input: std.bytes.Bytes) -> http.ReplyHead
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { Broken } {
+    loop {
+        while std.bytes.find(input, 0, input.len(), "\r\n\r\n") == input.len() {
+            if input.len() > http.MAX_REPLY_HEAD { fail Broken {} }
+            if receive(mut wire, wire.layers.len(), mut input)? == 0 { fail Broken {} }
+        }
+        let head = http.parse_reply_head(input, false) catch { http.BadReply { .. } => fail Broken {} }
+        input.consume(head.body_start)
+        if head.status > 199 { return head }
+    }
+}
+
+fn read_body(mut wire: Wire, framing: http.BodyFraming, mut input: std.bytes.Bytes) -> std.bytes.Bytes
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { RequestFailure } {
+    let body = std.bytes.Bytes.new()
+    let decoder = http.ChunkedDecoder.new()
+    try {
+        loop {
+            let done = match framing {
+                .Empty => true
+                .Chunked => {
+                    let used = decoder.feed_bounded(input, mut body, MAX_RESPONSE_BYTES)?
+                    input.consume(used)
+                    decoder.is_done()
+                }
+                .Sized { len } => {
+                    take(mut input, mut body, len - body.len())
+                    body.len() == len
+                }
+                .UntilClose => {
+                    take(mut input, mut body, input.len())
+                    false
+                }
+            }
+            if body.len() > MAX_RESPONSE_BYTES { fail RequestFailure.TooLarge }
+            if done { return body }
+            if receive(mut wire, wire.layers.len(), mut input)? == 0 {
+                if framing is .UntilClose { return body }
+                fail RequestFailure.Decoding
+            }
+        }
+    } catch {
+        http.BodyTooLarge { .. } => fail RequestFailure.TooLarge
+        http.BadReply { .. } => fail RequestFailure.Decoding
+        Broken {} => fail RequestFailure.Decoding
+        _ => ?
+    }
+}
+
+fn take(mut from: std.bytes.Bytes, mut into: std.bytes.Bytes, most: u64) {
+    let len = std.num.min(from.len(), most)
+    into.push_bytes(from.view_of()[0..len])
+    from.consume(len)
+}

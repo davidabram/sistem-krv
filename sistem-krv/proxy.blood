@@ -1,0 +1,102 @@
+namespace sistem_krv
+
+struct Target {
+    name: str
+    port: u16
+    secure: bool
+}
+
+struct Proxy {
+    target: Target
+    authorization: str
+    supported: bool
+}
+
+fn target_of(url: std.url.Url) -> Target {
+    let bracketed = url.host.starts_with("[")
+    let name = if bracketed { url.host[1..url.host.len() - 1].clone() } else { url.host.clone() }
+    let secure = url.scheme == "https"
+    Target { name, port: url.port ?? (if secure { 443 } else { 80 }), secure }
+}
+
+fn first_variable(upper: str, lower: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(upper) ?? std.sys.Env.var(lower) ?? ""
+}
+
+fn find_proxy(target: Target) -> Option<Proxy> needs { std.sys.Env } {
+    if std.sys.Env.var_bytes("REQUEST_METHOD") is .Some(_) { return .None }
+    if is_excluded(target.name, first_variable("NO_PROXY", "no_proxy")) { return .None }
+    let own = read_proxy(first_variable("HTTPS_PROXY", "https_proxy"))
+    if own is .Some(_) { return own }
+    read_proxy(first_variable("ALL_PROXY", "all_proxy"))
+}
+
+fn read_proxy(text: str) -> Option<Proxy> {
+    if text == "" { return .None }
+    let url = std.url.parse(if text.contains("://") { text.clone() } else { "http://$text" }) catch {
+        std.Malformed { .. } => return .None
+    }
+    let known: [str; 6] = ["http", "https", "socks4", "socks4a", "socks5", "socks5h"]
+    let usable = false
+    for scheme in known { if scheme == url.scheme { usable = true } }
+    if !usable || url.host == "" { return .None }
+    let supported = url.scheme.starts_with("http")
+    let authorization = ""
+    if url.userinfo != "" && supported {
+        let credentials = ""
+        std.enc.push_percent_decode_lossy(mut credentials, url.username())
+        credentials.push(":")
+        std.enc.push_percent_decode_lossy(mut credentials, url.password())
+        authorization = "Basic ${std.enc.base64_str(credentials, .Standard)}"
+    }
+    .Some(Proxy { target: target_of(url), authorization, supported })
+}
+
+fn is_excluded(host: str, list: str) -> bool {
+    let address = try { Option.Some(std.sys.IpAddr.parse(host)?) } catch { std.Malformed { .. } => .None }
+    for part in list.split(",") {
+        let entry = part.trim()
+        if entry == "" { continue }
+        if is_address_rule(entry) {
+            if address is .Some(ip) && covers(entry, ip) { return true }
+        } else if address is .None && covers_name(std.text.ascii_lower_str(entry), std.text.ascii_lower_str(host)) { return true }
+    }
+    false
+}
+
+fn split_rule(entry: str) -> Option<(std.sys.IpAddr, u64)> {
+    let parts = entry.split("/")
+    let ip = std.sys.IpAddr.parse(parts[0]) catch { std.Malformed { .. } => return .None }
+    let most: u64 = if ip is .V4(_) { 32 } else { 128 }
+    if parts.len() == 1 { return .Some((ip, most)) }
+    let bits = std.num.parse_u64(parts[1]) catch { _ => return .None }
+    if parts.len() > 2 || bits > most { return .None }
+    .Some((ip, bits))
+}
+
+fn is_address_rule(entry: str) -> bool { split_rule(entry) is .Some(_) }
+
+fn octets(ip: std.sys.IpAddr) -> Vec<u8> {
+    match ip {
+        .V4(address) => address.octets()[..].to_vec()
+        .V6(address) => address.octets()[..].to_vec()
+    }
+}
+
+fn covers(entry: str, ip: std.sys.IpAddr) -> bool {
+    let .Some((network, bits)) = split_rule(entry) else { return false }
+    let a = octets(network)
+    let b = octets(ip)
+    if a.len() != b.len() { return false }
+    for i in 0..bits {
+        let mask: u8 = 128 >> (i % 8).to_u8()
+        if (a[i / 8] & mask) != (b[i / 8] & mask) { return false }
+    }
+    true
+}
+
+fn covers_name(entry: str, host: str) -> bool {
+    if entry == "*" { return true }
+    let bare = if entry.starts_with(".") { entry[1..entry.len()].clone() } else { entry.clone() }
+    host == bare || host.ends_with(".$bare")
+}

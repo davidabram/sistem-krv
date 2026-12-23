@@ -1,0 +1,187 @@
+namespace sistem_krv
+
+const SLICE_NS: u64 = 20000000
+const FIRST_ATTEMPT_NS: u64 = 300000000
+const READ_BYTES: u64 = 16384
+
+shareable extern service NativeTls {
+    fn prepare() -> i32 = "sistem_tls_prepare"
+    fn open(name: [u8]) -> u64 = "sistem_tls_open"
+    fn close(connection: u64) = "sistem_tls_close"
+    fn handshaking(connection: u64) -> i32 = "sistem_tls_handshaking"
+    fn closed(connection: u64) -> i32 = "sistem_tls_closed"
+    fn feed(connection: u64, data: [u8]) -> i32 = "sistem_tls_feed"
+    fn take(connection: u64, mut out: [u8]) -> u64 = "sistem_tls_take"
+    fn write(connection: u64, data: [u8]) -> i32 = "sistem_tls_write"
+    fn read(connection: u64, mut out: [u8]) -> u64 = "sistem_tls_read"
+}
+
+@derive(Eq, Show)
+struct Broken {}
+
+linear struct Wire {
+    fd: std.os.Fd
+    poll: std.sys.Poller
+    layers: Vec<u64>
+    cancel: std.tasks.CancelToken
+}
+
+fn broken(error: std.sys.IoError) -> Broken { Broken {} }
+
+fn connect(addresses: Vec<std.sys.SocketAddr>, cancel: std.tasks.CancelToken) -> Wire
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks }
+    fails { Broken } {
+    let limit = FIRST_ATTEMPT_NS
+    loop {
+        let retry = false
+        for address in addresses {
+            let wait = if addresses.len() == 1 { std.u64.MAX } else { limit }
+            match attempt(address, wait, cancel) {
+                .Connected { wire } => return wire
+                .Slow => retry = true
+                .Refused => ()
+            }
+        }
+        if !retry || cancel.is_cancelled() { fail Broken {} }
+        limit *= 10
+    }
+}
+
+enum Attempt {
+    Connected { wire: Wire },
+    Slow,
+    Refused,
+}
+
+fn attempt(address: std.sys.SocketAddr, limit_ns: u64, cancel: std.tasks.CancelToken) -> Attempt
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    let poll = std.sys.Poll.open() catch { std.sys.IoError { .. } => return .Refused }
+    let started = std.sys.Net.connect_start(address) catch {
+        std.sys.IoError { .. } => {
+            close_poll(mut poll)
+            return .Refused
+        }
+    }
+    let (fd, pending) = match move started {
+        .Connected { fd } => (fd, false)
+        .InProgress { fd } => (fd, true)
+    }
+    let wire = Wire { fd, poll, layers: [], cancel }
+    let begun = std.sys.Clock.now()
+    let outcome: Option<bool> = try {
+        std.sys.Net.set_nonblocking(wire.fd, true)?
+        std.sys.Poll.register_fd(mut wire.poll, wire.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Writable))?
+        let ready = !pending
+        while !ready && !cancel.is_cancelled() && std.sys.Clock.now() - begun < limit_ns {
+            ready = wait_slice(mut wire)?
+        }
+        if ready && pending { std.sys.Net.connect_finish(wire.fd)? }
+        .Some(ready)
+    } catch { std.sys.IoError { .. } => .None }
+    if outcome == .Some(true) { return .Connected { wire: move wire } }
+    disconnect(move wire)
+    if outcome is .None { .Refused } else { .Slow }
+}
+
+fn close_poll(mut poll: std.sys.Poller) needs { std.sys.Poll } { let _ = try std.sys.Poll.close(mut poll) }
+
+fn disconnect(move wire: Wire) needs { NativeTls, std.sys.Net, std.sys.Poll } {
+    for layer in wire.layers { NativeTls.close(layer) }
+    let Wire { fd, poll, .. } = move wire
+    close_poll(mut poll)
+    let _ = try std.sys.Net.close(move fd)
+}
+
+fn wait_slice(mut wire: Wire) -> bool needs { std.sys.Poll } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    std.sys.Poll.wait(mut wire.poll, mut events, .Some(SLICE_NS))? > 0
+}
+
+fn wait_for(mut wire: Wire, flag: std.sys.InterestFlag) needs { std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, Broken } {
+    std.sys.Poll.modify_fd(mut wire.poll, wire.fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(flag))?
+    loop {
+        if wire.cancel.is_cancelled() { fail Broken {} }
+        if wait_slice(mut wire)? { return }
+    }
+}
+
+fn send(mut wire: Wire, level: u64, data: std.bytes.Bytes)
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { Broken } {
+    if level > 0 {
+        let status = NativeTls.write(wire.layers[level - 1], data)
+        if status != 0 { fail Broken {} }
+        return flush(mut wire, level)?
+    }
+    let sent: u64 = 0
+    while sent < data.len() {
+        try { sent += std.sys.Net.send_from(wire.fd, data, sent)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { fail Broken {} }
+                pause(mut wire, .Writable)?
+            }
+        }
+    }
+}
+
+fn pause(mut wire: Wire, flag: std.sys.InterestFlag) needs { std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    wait_for(mut wire, flag) catch {
+        std.sys.IoError { .. } => fail Broken {}
+        Broken {} => fail Broken {}
+    }
+}
+
+fn flush(mut wire: Wire, level: u64) needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    loop {
+        let room = [0u8; 16384]
+        let len = NativeTls.take(wire.layers[level - 1], mut room[..])
+        if len == 0 { return }
+        let data = std.bytes.Bytes.new()
+        data.push_bytes(room[0..len])
+        send(mut wire, level - 1, data)?
+    }
+}
+
+fn receive(mut wire: Wire, level: u64, mut into: std.bytes.Bytes) -> u64
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks }
+    fails { Broken } {
+    if level == 0 {
+        loop {
+            if wire.cancel.is_cancelled() { fail Broken {} }
+            try { return std.sys.Net.recv_upto(wire.fd, mut into, READ_BYTES)? } catch {
+                std.sys.IoError { kind, .. } => {
+                    if !(kind is .WouldBlock) { fail Broken {} }
+                    pause(mut wire, .Readable)?
+                }
+            }
+        }
+    }
+    let layer = wire.layers[level - 1]
+    loop {
+        let room = [0u8; 16384]
+        let len = NativeTls.read(layer, mut room[..])
+        if len > 0 {
+            into.push_bytes(room[0..len])
+            return len
+        }
+        if NativeTls.closed(layer) != 0 { return 0 }
+        advance(mut wire, level)?
+    }
+}
+
+fn advance(mut wire: Wire, level: u64) needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    let data = std.bytes.Bytes.new()
+    if receive(mut wire, level - 1, mut data)? == 0 { fail Broken {} }
+    let status = NativeTls.feed(wire.layers[level - 1], data)
+    flush(mut wire, level)?
+    if status != 0 { fail Broken {} }
+}
+
+fn secure(mut wire: Wire, name: str) needs { NativeTls, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { Broken } {
+    let layer = NativeTls.open(name)
+    if layer == 0 { fail Broken {} }
+    wire.layers.push(layer)
+    let level = wire.layers.len()
+    flush(mut wire, level)?
+    while NativeTls.handshaking(layer) != 0 { advance(mut wire, level)? }
+}

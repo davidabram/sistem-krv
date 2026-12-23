@@ -2,9 +2,12 @@ Package {
     name: "sistem_krv"
     src: "."
     entry: "sistem_krv.main"
-    ffi: Ffi {}
+    ffi: Ffi { symbols: ["sistem_tls_*"] }
     deps: [
         Dep { name: "blood_ibex", allow_ffi: true }
         Dep { name: "blood_mcp" }
+        Dep { name: "http", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc" }
+        Dep { name: "toml" }
     ]
 }

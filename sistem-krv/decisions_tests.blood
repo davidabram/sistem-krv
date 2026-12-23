@@ -1,0 +1,47 @@
+namespace sistem_krv
+
+fn value_of(text: str) -> std.json.Value {
+    blood_ibex.json.parse(std.bytes.of_str(text)) catch { blood_ibex.json.Invalid { .. } => .Null }
+}
+
+fn request_of(text: str) -> str {
+    try { read_request(value_of(text), "m")?.body } catch { Mismatch { message } => "! $message" }
+}
+
+fn response_of(questions: str, answers: str) -> str {
+    let body = "{\"model\":\"m\",\"usage\":{\"tokens\":1},\"answers\":$answers}"
+    try { read_response(std.bytes.of_str(body), value_of(questions))? } catch { Mismatch { message } => "! $message" }
+}
+
+test "requests are written in the API's order" {
+    let asked = r#"{"questions":{"b":{"type":"noul","criteria":{"false":"no","true":"yes"}},"a":{"criteria":["x","y"],"type":"score"}},"state":"s"}"#
+    let want = r#"{"model":"m","state":"s","questions":{"a":{"type":"score","criteria":["x","y"]},"b":{"type":"noul","criteria":{"true":"yes","false":"no"}}}}"#
+    assert request_of(asked) == want
+}
+
+test "requests are checked" {
+    let cases: Vec<(str, str)> = [
+        (r#"{"state":1,"questions":{"q":{"type":"noul","instructions":"?"}}}"#, "! state must be a string, object or array"),
+        (r#"{"state":"s","questions":{}}"#, "! at least one question is required"),
+        (r#"{"state":"s"}"#, "! missing field `questions`"),
+        (r#"{"state":"s","questions":{"q":{"type":"noul"}}}"#, "! question \"q\" needs instructions or criteria"),
+        (r#"{"state":"s","questions":{"q":{"type":"choice","criteria":{"a":"x"}}}}"#, "! question \"q\" needs at least 2 choices"),
+    ]
+    for (text, want) in cases { assert request_of(text) == want }
+}
+
+test "answers must fit their questions" {
+    let choice = r#"{"q":{"type":"choice","criteria":{"a":"x","b":"y"}}}"#
+    let score = r#"{"q":{"type":"score","criteria":["x","y"]}}"#
+    let cases: Vec<(str, str, str)> = [
+        (choice.clone(), "{}", "! no answer for question \"q\""),
+        (choice.clone(), r#"{"q":{"type":"choice","choice":"c"}}"#, "! question \"q\" chose unknown \"c\""),
+        (choice.clone(), r#"{"q":{"type":"score","score":1}}"#, "! question \"q\" got an answer of the wrong type"),
+        (choice.clone(), r#"{"q":{"type":"choice","choice":"a","probabilities":{"a":1.5}}}"#, "! question \"q\" has probability 1.5 outside 0 to 1"),
+        (score.clone(), r#"{"q":{"type":"score","score":2}}"#, "! question \"q\" has score 2 outside 0 to 1"),
+        (score.clone(), r#"{"q":{"type":"score","score":1,"legend":{"01":"x"}}}"#, "! question \"q\" has legend for invalid level \"01\""),
+    ]
+    for (questions, answers, want) in cases { assert response_of(questions, answers) == want }
+    assert !response_of(choice, r#"{"q":{"type":"refusal"}}"#).starts_with("!")
+    assert !response_of(choice, r#"{"q":{"type":"choice","choice":"a"}}"#).starts_with("!")
+}

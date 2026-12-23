@@ -36,6 +36,7 @@ let
           ../native/src
         ];
         sourceRoot = "source/native";
+        preBuild = "unset AWS_LC_SYS_USE_SYSTEM";
         cargoLock = {
           lockFile = ../native/Cargo.lock;
           outputHashes."ibex-agent-0.1.0" = "sha256-V4tdHZSc3oYRDz0HxMJAjpKVj/iJsl3/ZjHzFeERkGE=";
@@ -96,6 +97,7 @@ let
       buildPhase = ''
         runHook preBuild
         blood test blood-ibex
+        blood test sistem-krv
         runHook postBuild
       '';
       installPhase = "touch $out";

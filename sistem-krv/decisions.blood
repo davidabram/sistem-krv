@@ -1,0 +1,303 @@
+namespace sistem_krv
+
+const MAX_INPUT_BYTES: u64 = 1048576
+const MAX_NAME_BYTES: u64 = 64
+
+const MAX_REQUESTS: u64 = 8
+
+struct Client {
+    endpoint: Endpoint
+    model: str
+    requests: std.sync.Semaphore
+}
+
+layer Decide(move client: Client, lookups: std.sync.Channel<Lookup>): blood_ibex.Tools
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    fn call(arguments: std.json.Value, cancel: std.tasks.CancelToken) -> std.Result<str, str> {
+        if blood_ibex.json.encode(arguments).len() > MAX_INPUT_BYTES {
+            return .Err("system1.decide: serialized input exceeds $MAX_INPUT_BYTES bytes")
+        }
+        let questions = read_request(arguments, client.model) catch {
+            Mismatch { message } => return .Err("system1.decide: invalid input: $message")
+        }
+        while !client.requests.acquire_timeout(1, std.time.Duration { ns: SLICE_NS.to_i64() }) {
+            if cancel.is_cancelled() { return .Err("cancelled") }
+        }
+        let outcome = decide(client.endpoint, questions, lookups, cancel)
+        client.requests.release(1)
+        outcome
+    }
+}
+
+fn decide(endpoint: Endpoint, questions: Questions, lookups: std.sync.Channel<Lookup>, cancel: std.tasks.CancelToken) -> std.Result<str, str>
+    needs { NativeTls, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let body = post(endpoint, questions.body, lookups, cancel)?
+        .Ok(read_response(body, questions.asked)?)
+    } catch {
+        Mismatch { message } => .Err("system1.decide: invalid response: $message")
+        RequestFailure.Sending => {
+            .Err("system1.decide: request failed: error sending request for url (${endpoint.url})")
+        }
+        RequestFailure.Decoding => .Err("system1.decide: request failed: error decoding response body")
+        RequestFailure.Status { code } => .Err("system1.decide: Decisions API returned HTTP $code ${reason(code)}")
+        RequestFailure.TooLarge => .Err("system1.decide: invalid response: body exceeds $MAX_RESPONSE_BYTES bytes")
+    }
+}
+
+struct Questions {
+    body: str
+    asked: std.json.Value
+}
+
+fn read_request(arguments: std.json.Value, model: str) -> Questions fails { Mismatch } {
+    check_fields(arguments, "struct Request", ["state", "questions"], true)?
+    let .Object { keys, values } = arguments else { fail wrong_type(arguments, "struct Request") }
+    for i in 0..keys.len() {
+        if keys[i] == "questions" { check_questions(values[i])? }
+    }
+    let state = required(arguments, "state")?
+    let questions = required(arguments, "questions")?
+    if !(state is .Str { .. } | .List { .. } | .Object { .. }) {
+        fail mismatch("state must be a string, object or array")
+    }
+    let .Object { keys: names, .. } = questions else { fail wrong_type(questions, "a map") }
+    if names.len() == 0 { fail mismatch("at least one question is required") }
+    let written = ""
+    for name in sorted(names) {
+        let question = optional(questions, name)
+        check_question(name, question)?
+        let comma = if written == "" { "" } else { "," }
+        written.push("$comma${std.json.encode(name)}:${write_question(question)}")
+    }
+    let body = "{\"model\":${std.json.encode(model)},\"state\":${blood_ibex.json.encode(state)},\"questions\":{$written}}"
+    Questions { body, asked: questions }
+}
+
+fn sorted(names: buf<str>) -> Vec<str> {
+    let list: Vec<str> = []
+    for i in 0..names.len() { if !list.contains(names[i]) { list.push(names[i].clone()) } }
+    list.sort()
+    list
+}
+
+fn check_questions(questions: std.json.Value) fails { Mismatch } {
+    let .Object { values, .. } = questions else { fail wrong_type(questions, "a map") }
+    for i in 0..values.len() {
+        let question = values[i]
+        let kind = read_tag(question, "Question", ["noul", "choice", "score"])?
+        check_untagged(question, ["instructions", "criteria"])?
+        let .Object { keys, values: members } = question else { continue }
+        for k in 0..keys.len() {
+            if members[k].is_null() && (keys[k] == "instructions" || kind == "noul") { continue }
+            if keys[k] == "instructions" { check_text(members[k])? }
+            if keys[k] == "criteria" { check_criteria(kind, members[k])? }
+        }
+        if kind != "noul" { let _ = required(question, "criteria")? }
+    }
+}
+
+fn check_untagged(value: std.json.Value, known: [str]) fails { Mismatch } {
+    let .Object { keys, .. } = value else { return }
+    for i in 0..keys.len() {
+        let found = keys[i] == "type"
+        for name in known { if name == keys[i] { found = true } }
+        if !found { fail mismatch("unknown field `${keys[i]}`, expected ${one_of(known)}") }
+    }
+}
+
+fn check_criteria(kind: str, criteria: std.json.Value) fails { Mismatch } {
+    if kind == "choice" { return check_texts(criteria)? }
+    if kind == "score" {
+        let .List { items } = criteria else { fail wrong_type(criteria, "a sequence") }
+        for i in 0..items.len() { check_text(items[i])? }
+        return
+    }
+    check_fields(criteria, "struct NoulCriteria", ["true", "false"], true)?
+    check_texts(criteria)?
+    let _ = required(criteria, "true")?
+    let _ = required(criteria, "false")?
+}
+
+fn check_question(name: str, question: std.json.Value) fails { Mismatch } {
+    let valid = name.len() > 0 && name.len() <= MAX_NAME_BYTES
+    let bytes: [u8] = name
+    for byte in bytes { if !is_name_byte(byte) { valid = false } }
+    let shown = blood_ibex.quoted(name)
+    if !valid {
+        fail mismatch("question name $shown must be 1 to $MAX_NAME_BYTES ASCII letters, digits, underscores or hyphens")
+    }
+    let kind = optional(question, "type").as_str() ?? ""
+    let criteria = optional(question, "criteria")
+    if kind == "noul" && criteria.is_null() && optional(question, "instructions").is_null() {
+        fail mismatch("question $shown needs instructions or criteria")
+    }
+    if kind == "choice" && count(criteria) < 2 { fail mismatch("question $shown needs at least 2 choices") }
+    if kind == "score" && count(criteria) < 2 { fail mismatch("question $shown needs at least 2 levels") }
+}
+
+fn is_name_byte(byte: u8) -> bool {
+    let letter = (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z')
+    letter || (byte >= '0' && byte <= '9') || byte == '_' || byte == '-'
+}
+
+fn count(value: std.json.Value) -> u64 {
+    match value {
+        .Object { keys, .. } => sorted(keys).len()
+        _ => value.len()
+    }
+}
+
+fn write_question(question: std.json.Value) -> str {
+    let kind = optional(question, "type")
+    let out = "{\"type\":${blood_ibex.json.encode(kind)}"
+    let instructions = optional(question, "instructions")
+    if !instructions.is_null() { out.push(",\"instructions\":${blood_ibex.json.encode(instructions)}") }
+    let criteria = optional(question, "criteria")
+    if !criteria.is_null() {
+        if (kind.as_str() ?? "") == "noul" {
+            let yes = blood_ibex.json.encode(optional(criteria, "true"))
+            let no = blood_ibex.json.encode(optional(criteria, "false"))
+            out.push(",\"criteria\":{\"true\":$yes,\"false\":$no}")
+        } else { out.push(",\"criteria\":${blood_ibex.json.encode(criteria)}") }
+    }
+    out.push("}")
+    out
+}
+
+fn read_response(body: [u8], asked: std.json.Value) -> str fails { Mismatch } {
+    let response = blood_ibex.json.parse(body) catch { blood_ibex.json.Invalid { message } => fail mismatch(message) }
+    if response is .List { items } && items.len() < 5 {
+        fail mismatch("invalid length ${items.len()}, expected struct Response with 5 elements")
+    }
+    check_fields(response, "struct Response", ["id", "model", "provider", "answers", "usage"], false)?
+    let .Object { keys, values } = response else { fail wrong_type(response, "struct Response") }
+    for i in 0..keys.len() {
+        let key = keys[i]
+        if (key == "id" || key == "provider") && !values[i].is_null() { check_text(values[i])? }
+        if key == "model" { check_text(values[i])? }
+        if key == "answers" { check_answers(values[i])? }
+    }
+    let out = std.json.object()
+    out.push("id", optional(response, "id"))
+    out.push("model", required(response, "model")?)
+    out.push("provider", optional(response, "provider"))
+    let answers = required(response, "answers")?
+    let usage = required(response, "usage")?
+    out.push("answers", match_answers(asked, answers)?)
+    out.push("usage", usage)
+    blood_ibex.json.encode(std.json.ObjectBuilder.finish(move out))
+}
+
+fn check_answers(answers: std.json.Value) fails { Mismatch } {
+    let .Object { values, .. } = answers else { fail wrong_type(answers, "a map") }
+    for i in 0..values.len() {
+        let answer = values[i]
+        let kind = read_tag(answer, "Answer", ["noul", "choice", "score", "refusal"])?
+        if kind == "refusal" { continue }
+        let fields = answer_fields(kind)
+        check_fields(answer, "", fields, false)?
+        let .Object { keys, values: members } = answer else { continue }
+        for k in 0..keys.len() {
+            let key = keys[k]
+            let member = members[k]
+            if !fields.contains(key) { continue }
+            if key == kind {
+                if kind == "choice" { check_text(member)? } else { check_number(member)? }
+            } else if !member.is_null() {
+                if key == "confidence" { check_number(member)? }
+                if key == "probabilities" { check_numbers(member)? }
+                if key == "legend" { check_texts(member)? }
+            }
+        }
+        let _ = required(answer, kind)?
+    }
+}
+
+fn answer_fields(kind: str) -> Vec<str> {
+    if kind == "noul" { return ["noul", "confidence"] }
+    if kind == "choice" { return ["choice", "probabilities", "confidence"] }
+    if kind == "score" { return ["score", "probabilities", "legend", "confidence"] }
+    []
+}
+
+fn match_answers(asked: std.json.Value, answers: std.json.Value) -> std.json.Value fails { Mismatch } {
+    let .Object { keys: answered, .. } = answers else { fail wrong_type(answers, "a map") }
+    for name in sorted(answered) {
+        if asked.get_view(name) is .None { fail mismatch("answer for unknown question ${blood_ibex.quoted(name)}") }
+    }
+    let .Object { keys: names, .. } = asked else { fail wrong_type(asked, "a map") }
+    let out = std.json.object()
+    for name in sorted(names) {
+        let shown = blood_ibex.quoted(name)
+        let .Some(answer) = answers.get_view(name) else { fail mismatch("no answer for question $shown") }
+        out.push(name, match_answer(shown, optional(asked, name), answer.to_owned())?)
+    }
+    std.json.ObjectBuilder.finish(move out)
+}
+
+fn match_answer(shown: str, question: std.json.Value, answer: std.json.Value) -> std.json.Value fails { Mismatch } {
+    let kind = optional(answer, "type").as_str() ?? ""
+    let out = std.json.object()
+    out.push("type", optional(answer, "type"))
+    for field in answer_fields(kind) { out.push(field, optional(answer, field)) }
+    let built = std.json.ObjectBuilder.finish(move out)
+    if kind == "refusal" { return built }
+    if kind != (optional(question, "type").as_str() ?? "") {
+        fail mismatch("question $shown got an answer of the wrong type")
+    }
+    let criteria = optional(question, "criteria")
+    let probabilities = optional(answer, "probabilities")
+    if kind == "noul" { check_probability(shown, optional(answer, "noul"))? }
+    if kind == "choice" {
+        let choice = optional(answer, "choice").as_str() ?? ""
+        if criteria.get_view(choice) is .None { fail mismatch("question $shown chose unknown ${blood_ibex.quoted(choice)}") }
+        for key in sorted_keys(probabilities) {
+            if criteria.get_view(key) is .None {
+                fail mismatch("question $shown has probability for unknown choice ${blood_ibex.quoted(key)}")
+            }
+        }
+    }
+    if kind == "score" {
+        let most = criteria.len() - 1
+        let score = optional(answer, "score").as_f64() ?? -1.0
+        if !(score >= 0.0 && score <= most.to_f64()) {
+            fail mismatch("question $shown has score ${display(score)} outside 0 to $most")
+        }
+        for key in sorted_keys(probabilities) {
+            if !is_level(key, most) {
+                fail mismatch("question $shown has probability for invalid level ${blood_ibex.quoted(key)}")
+            }
+        }
+        for key in sorted_keys(optional(answer, "legend")) {
+            if !is_level(key, most) {
+                fail mismatch("question $shown has legend for invalid level ${blood_ibex.quoted(key)}")
+            }
+        }
+    }
+    for key in sorted_keys(probabilities) { check_probability(shown, optional(probabilities, key))? }
+    check_probability(shown, optional(answer, "confidence"))?
+    built
+}
+
+fn sorted_keys(value: std.json.Value) -> Vec<str> {
+    if value is .Object { keys, .. } { return sorted(keys) }
+    []
+}
+
+fn is_level(key: str, most: u64) -> bool {
+    let level = std.num.parse_u64(key) catch { _ => return false }
+    level <= most && "$level" == key
+}
+
+fn check_probability(shown: str, value: std.json.Value) fails { Mismatch } {
+    let .Some(found) = value.as_f64() else { return }
+    if !(found >= 0.0 && found <= 1.0) {
+        fail mismatch("question $shown has probability ${display(found)} outside 0 to 1")
+    }
+}
+
+fn display(value: f64) -> str {
+    let text = blood_ibex.json.plain_float(value)
+    if text.ends_with(".0") { text[0..text.len() - 2].clone() } else { text }
+}

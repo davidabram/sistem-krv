@@ -1,0 +1,19 @@
+namespace sistem_krv
+
+const PROVIDER: str = "[provider]\nendpoint = \"https://api.test/v1\"\nmodel = \"m\"\napi_key = \"k\"\n"
+
+fn timeout_of(source: str) -> str {
+    try { "${parse_config(source)?.timeout_ms}" } catch { ConfigError { message } => message }
+}
+
+test "timeouts have a default and bounds" {
+    assert timeout_of(PROVIDER) == "30000"
+    assert timeout_of("$PROVIDER[execution]\ntimeout_seconds = 3600\n") == "3600000"
+    assert timeout_of("$PROVIDER[execution]\ntimeout_seconds = 0\n") == "execution.timeout_seconds must be between 1 and 3600"
+}
+
+test "mistakes name their line" {
+    assert timeout_of("${PROVIDER}extra = 1\n") == "line 5: unknown field `extra`, expected one of `endpoint`, `model`, `api_key`"
+    assert timeout_of("[provider]\nmodel = 1\n") == "line 2: invalid type: integer `1`, expected a string"
+    assert timeout_of("") == "line 1: missing field `provider`"
+}

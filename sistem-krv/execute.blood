@@ -1,0 +1,95 @@
+namespace sistem_krv
+
+const NAME: str = "sistem-krv"
+const VERSION: str = "0.1.0"
+const EXECUTE: str = "execute"
+const MAX_SOURCE_BYTES: u64 = 1048576
+const MAX_EXECUTIONS: u64 = 4
+
+const DECIDE: blood_ibex.Tool = blood_ibex.Tool {
+    name: "system1.decide",
+    description: "Ask the Decisions API questions about a state.",
+    input_schema: r#"{"type":"object","properties":{"state":{},"questions":{"type":"object"}},"required":["state","questions"]}"#,
+}
+
+struct App {
+    timeout_ms: u64
+    executions: std.sync.Semaphore
+}
+
+layer Execute(move app: App): blood_mcp.Handler
+    needs { blood_ibex.Tools, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    fn call(name: str, arguments: Option<std.json.Value>, cancel: std.tasks.CancelToken) -> std.Result<blood_mcp.Outcome, jsonrpc.RpcError> {
+        if name != EXECUTE { return .Err(jsonrpc.RpcError.invalid_params("unknown tool: $name")) }
+        let code = read_code(arguments) catch {
+            Mismatch { message } => return .Err(jsonrpc.RpcError.invalid_params(message))
+        }
+        if !app.executions.try_acquire_one() {
+            return .Ok(.Failed { message: "all $MAX_EXECUTIONS execution slots are busy" })
+        }
+        let outcome = run(app.timeout_ms, code, cancel)
+        app.executions.release(1)
+        .Ok(outcome)
+    }
+}
+
+fn run(timeout_ms: u64, code: str, cancel: std.tasks.CancelToken) -> blood_mcp.Outcome
+    needs { blood_ibex.Tools, std.sys.Clock, std.sys.Process, std.tasks.Tasks } {
+    let worker = std.sys.Command { args: ["--worker"], ..std.sys.command("/proc/self/exe") }
+    let script = blood_ibex.Script { code: code.clone(), filename: "execute.ts", timeout_ms }
+    try {
+        let result = blood_ibex.execute(worker, DECIDE, LIMITS, script, cancel)?
+        .Structured { json: "{\"result\":${blood_ibex.json.encode(result)}}" }
+    } catch {
+        blood_ibex.Failure.Cancelled => .Failed { message: "execution cancelled" }
+        blood_ibex.Failure.Failed { message } => .Failed { message }
+    }
+}
+
+fn read_code(arguments: Option<std.json.Value>) -> str fails { Mismatch } {
+    let missing = Mismatch { message: "missing field `code`" }
+    let .Some(found) = arguments else { fail missing }
+    let unknown = ""
+    if found is .Object { keys, .. } {
+        for i in 0..keys.len() {
+            let key = keys[i]
+            if key != "code" && (unknown == "" || key < unknown) { unknown = key.clone() }
+        }
+    }
+    let refused = Mismatch { message: "unknown field `$unknown`, expected `code`" }
+    if unknown != "" && unknown < "code" { fail refused }
+    let source = ""
+    match found.get_view("code") {
+        .Some(.Str { value }) => source = value.clone()
+        .Some(other) => fail wrong_type(other, "a string")
+        .None => {
+            if unknown == "" { fail missing }
+        }
+    }
+    if unknown != "" { fail refused }
+    if source.len() > MAX_SOURCE_BYTES { fail Mismatch { message: "code exceeds $MAX_SOURCE_BYTES bytes" } }
+    source
+}
+
+fn tools(timeout_ms: u64) -> str {
+    let lines: Vec<str> = [
+        "Runs `code`, JavaScript or TypeScript, in a fresh, OS-sandboxed Ibex worker process and returns {\"result\": value}. Top-level `await` works. `return` a JSON-serializable value or end with an expression. Scripts have no filesystem, environment, module, timer, network, `eval` or `Function` access, and built-in objects are frozen. The only host API is `tools.system1.decide({state, questions})`, which calls the Decisions API and resolves to {id, model, provider, answers, usage} with answers keyed by question name.",
+        "",
+        "- `state` is a string, object or array.",
+        "- `questions` maps names (1–64 ASCII letters, digits, `_` or `-`) to questions. Each takes optional `instructions`. Unknown fields are rejected.",
+        "- `noul`: needs `instructions`, `criteria: {true: \"...\", false: \"...\"}` or both. Answer: `noul`, a probability from 0 to 1.",
+        "- `choice`: `criteria` maps at least 2 IDs to descriptions. Answer: `choice` (an ID) and optional `probabilities`.",
+        "- `score`: `criteria` lists at least 2 level descriptions in ascending order. Answer: `score` from 0 to criteria.length − 1, often fractional, with optional `probabilities` and `legend`.",
+        "- Answers may include `confidence`. Any answer can be `{type: \"refusal\"}`, so check `answer.type` first.",
+        "",
+        "Run independent decisions concurrently with Promise.all, or Promise.allSettled to keep partial results. A failed decision rejects with an Error. A call without `state` or `questions`, with non-JSON input or over the call limit throws a TypeError immediately.",
+        "",
+        "Example: `const d = await tools.system1.decide({state: \"Checkout fails in Safari\", questions: {bug: {type: \"noul\", instructions: \"Is this a bug?\"}}}); const a = d.answers.bug; return a.type === \"noul\" ? a.noul : null;`",
+        "",
+        "Limits: a ${timeout_ms / 1000} s deadline per execution covering both JavaScript and pending decisions, ${LIMITS.fuel / 1000000} million fuel units of interpreted instructions, a ${LIMITS.heap_bytes / 1048576} MiB heap, ${LIMITS.calls} decide() calls per execution, 1 MiB of JSON per decide() input, ${LIMITS.result_bytes / 1048576} MiB of JSON in the result and ${MAX_SOURCE_BYTES / 1048576} MiB of source. Running out of time, fuel or memory stops the execution and can't be caught. At most $MAX_EXECUTIONS executions and 8 inference requests run at once; extra executions fail immediately. An execution fails if it ends with a promise that can never settle.",
+    ]
+    let description = std.json.encode(std.text.join(lines, "\n"))
+    let input = r#"{"additionalProperties":false,"properties":{"code":{"type":"string"}},"required":["code"],"type":"object"}"#
+    let output = r#"{"properties":{"result":{}},"required":["result"],"type":"object"}"#
+    "[{\"name\":\"$EXECUTE\",\"description\":$description,\"inputSchema\":$input,\"outputSchema\":$output}]"
+}

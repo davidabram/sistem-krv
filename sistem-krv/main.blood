@@ -9,12 +9,54 @@ const LIMITS: blood_ibex.Limits = blood_ibex.Limits {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_ibex.Native } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks, blood_ibex.Native, NativeTls } {
         let args = std.os.args()
         if args.len() > 0 && args[0] == "--worker" { blood_ibex.work("sistem-krv worker", LIMITS) }
         if args.len() > 0 && args[0] == "--sandbox-selftest" { return selftest() }
-        1
+        start()
     }
+}
+
+fn start() -> u8
+    needs {
+        NativeTls, std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process,
+        std.sys.Stdio, std.tasks.Tasks
+    } {
+    try {
+        std.sys.Process.ignore_sigpipe()
+        let config = load()?
+        let endpoint = endpoint_of(config.provider) catch {
+            std.Malformed { .. } => return failed("provider.endpoint must be an https URL without credentials")
+        }
+        if NativeTls.prepare() != 0 { return failed("failed to build HTTP client: builder error") }
+        let server = blood_mcp.Server { name: NAME, version: VERSION, tools: tools(config.timeout_ms) }
+        let timeout_ms = config.timeout_ms
+        let name = nearest(endpoint).name
+        let client = Client { endpoint, model: config.provider.model, requests: std.sync.Semaphore.new(MAX_REQUESTS) }
+        let app = App { timeout_ms, executions: std.sync.Semaphore.new(MAX_EXECUTIONS) }
+        let lookups: std.sync.Channel<Lookup> = std.sync.Channel.new(0)
+        defer std.sync.Channel.close_drain(move lookups) { move lookup => drop_lookup(move lookup) }
+        scope {
+            let resolver = fork { answer_lookups(lookups, name) }
+            let outcome = try {
+                provide { Decide(move client, lookups) } {
+                    provide { Execute(move app) } { blood_mcp.serve(server)? }
+                }
+            }
+            lookups.close()
+            std.tasks.Task.join_ok(move resolver)
+            if outcome is .Err(error) { fail error }
+        }
+        0
+    } catch {
+        ConfigError { message } => failed(message)
+        blood_mcp.InitializeError { message } => failed("MCP initialization failed: $message")
+    }
+}
+
+fn failed(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("$NAME: $message")
+    1
 }
 
 fn selftest() -> u8 needs { blood_ibex.Native, std.sys.Stdio } {

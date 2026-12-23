@@ -1,0 +1,87 @@
+namespace sistem_krv
+
+@derive(Eq, Show)
+struct Mismatch { message: str }
+
+fn mismatch(message: str) -> Mismatch { Mismatch { message: message.clone() } }
+
+fn unexpected(value: std.json.Value) -> str {
+    match value {
+        .Null => "null"
+        .Bool { value } => "boolean `$value`"
+        .Number { value } => {
+            let whole = !value.text.contains(".") && !value.text.contains("e") && !value.text.contains("E")
+            if whole { return "integer `${value.text}`" }
+            "floating point `${blood_ibex.json.plain_float(std.num.parse_f64(value.text) ?? 0.0)}`"
+        }
+        .Str { value } => "string ${blood_ibex.quoted(value)}"
+        .List { .. } => "sequence"
+        .Object { .. } => "map"
+    }
+}
+
+fn wrong_type(value: std.json.Value, expected: str) -> Mismatch {
+    mismatch("invalid type: ${unexpected(value)}, expected $expected")
+}
+
+fn one_of(names: [str]) -> str {
+    let quoted: Vec<str> = []
+    for name in names { quoted.push("`$name`") }
+    if quoted.len() == 1 { return quoted[0].clone() }
+    if quoted.len() == 2 { return "${quoted[0]} or ${quoted[1]}" }
+    "one of ${std.text.join(quoted, ", ")}"
+}
+
+fn check_fields(value: std.json.Value, expected: str, known: [str], strict: bool) fails { Mismatch } {
+    let .Object { keys, .. } = value else { fail wrong_type(value, expected) }
+    let seen: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = keys[i]
+        let found = false
+        for name in known { if name == key { found = true } }
+        if !found {
+            if strict { fail mismatch("unknown field `$key`, expected ${one_of(known)}") }
+            continue
+        }
+        if seen.contains(key) { fail mismatch("duplicate field `$key`") }
+        seen.push(key.clone())
+    }
+}
+
+fn required(value: std.json.Value, name: str) -> std.json.Value fails { Mismatch } {
+    let .Some(found) = value.get_view(name) else { fail mismatch("missing field `$name`") }
+    found.to_owned()
+}
+
+fn optional(value: std.json.Value, name: str) -> std.json.Value {
+    match value.get_view(name) {
+        .Some(found) => found.to_owned()
+        .None => .Null
+    }
+}
+
+fn check_text(value: std.json.Value) fails { Mismatch } {
+    if !value.is_str() { fail wrong_type(value, "a string") }
+}
+
+fn check_number(value: std.json.Value) fails { Mismatch } {
+    if !value.is_number() { fail wrong_type(value, "f64") }
+}
+
+fn check_texts(value: std.json.Value) fails { Mismatch } {
+    let .Object { values, .. } = value else { fail wrong_type(value, "a map") }
+    for i in 0..values.len() { check_text(values[i])? }
+}
+
+fn check_numbers(value: std.json.Value) fails { Mismatch } {
+    let .Object { values, .. } = value else { fail wrong_type(value, "a map") }
+    for i in 0..values.len() { check_number(values[i])? }
+}
+
+fn read_tag(value: std.json.Value, owner: str, variants: [str]) -> str fails { Mismatch } {
+    if !value.is_object() { fail wrong_type(value, "internally tagged enum $owner") }
+    let tag = required(value, "type")?
+    let .Some(kind) = tag.as_str() else { fail wrong_type(tag, "variant identifier") }
+    for known in variants { if known == kind { return kind } }
+    fail mismatch("unknown variant `$kind`, expected ${one_of(variants)}")
+}
